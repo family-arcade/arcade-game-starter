@@ -26,7 +26,7 @@ Write for a child of about 8 to 12, often read aloud by a grown-up. Use short se
 
 ## What is here
 
-- `src/arcade/` is the **arcade kit**: the only door between the game and the arcade. Import `arcade` from `./arcade` and nothing else from that folder. Do not edit it. `scripts/kit-alone.test.mjs` checks that the kit type-checks when copied on its own; keep it passing.
+- `src/arcade/` is the **arcade kit**: the only door between the game and the arcade. Import from `./arcade` only (`arcade`, and `createSaveSync` for save sync), never from the files inside it. Do not edit it. `scripts/kit-alone.test.mjs` checks that the kit type-checks when copied on its own; keep it passing.
 - `src/game/rules.ts` is the game's rules: pure code, no screen, no network, seeded random numbers. `step(world, dt, inputs)` returns the next world. It holds a tiny example of the pattern (`World`, `createWorld`, `step`) with a test in `rules.test.ts`; replace it with the real game.
 - `src/game/draw.ts` paints a world on a `<canvas>` (an empty stub until there is a game).
 - `src/main.ts` wires it together: page, keyboard and touch, play together. Today it is only the start page (title, who is playing, Play together, a card) and a Play button that shows the empty playfield with the pause button.
@@ -78,7 +78,7 @@ Play together is up to 4 devices, host-authoritative: the host runs the rules an
 Saves can follow a child from one device to another and survive a wiped browser, when the family has a family accounts server. It is off until the game passes `apiBase`: without it there are no requests and no timers, and the game's own storage stays the source of truth.
 
 ```ts
-import { createSaveSync } from './arcade/saves';
+import { createSaveSync } from './arcade';
 
 const sync = createSaveSync({
   apiBase: 'https://accounts.example',  // the family's server address
