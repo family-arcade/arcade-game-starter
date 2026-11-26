@@ -388,7 +388,7 @@ describe('save sync', () => {
   });
 
   it('syncs only keys shaped <prefix><player>:<key>', async () => {
-    const d = kitDevice({ [PLAYER]: 'Ana', 'arcade-kit:star-catch:': 'x', [ANA + 'best']: '4', 'arcade-kit:star-catch:lone': '1' });
+    const d = kitDevice({ [PLAYER]: 'Ana', 'arcade-kit:star-catch:': 'x', [ANA + 'best']: '4', 'arcade-kit:star-catch:lone': '1', [ANA]: '2' });
     await d.sync.link(server.newCode(), 'Tablet');
     expect([...server.slots.keys()]).toEqual([ANA + 'best']);
     d.sync.stop();
@@ -546,6 +546,48 @@ describe('save sync', () => {
     for (const k of ['a', 'b', 'c']) expect(b.storage.getItem(ANA + k)).not.toBeNull();
     a.sync.stop();
     b.sync.stop();
+  });
+
+  it('saveNow on its own link state sends nothing, even when that key is listed', async () => {
+    const own = 'arcade-kit:saves:star-catch';
+    const d = kitDevice({ [ANA + 'best']: '1' }, GAME, [own, ...PREFIX_KEYS]);
+    await d.sync.link(server.newCode(), 'Tablet');
+    await tick(3000);
+    const before = server.puts.length;
+    d.sync.saveNow(own);
+    await tick(5000);
+    expect(server.puts.length).toBe(before);
+    expect(server.slots.has(own)).toBe(false);
+    d.sync.stop();
+  });
+
+  it('a pull skips the player key and other keys that are not <player>:<key>', async () => {
+    server.slots.set(PLAYER, { value: { _arcadeRaw: 'Ana' }, revision: 1, at: 1, device: 'x', seq: ++server.seq });
+    server.slots.set('arcade-kit:star-catch:lone', { value: { _arcadeRaw: '1' }, revision: 1, at: 1, device: 'x', seq: ++server.seq });
+    server.slots.set(ANA + 'best', { value: { _arcadeRaw: '7' }, revision: 1, at: 1, device: 'x', seq: ++server.seq });
+    const d = kitDevice({});
+    await d.sync.link(server.newCode(), 'Tablet');
+    expect(d.storage.getItem(PLAYER)).toBeNull();
+    expect(d.storage.getItem('arcade-kit:star-catch:lone')).toBeNull();
+    expect(d.storage.getItem(ANA + 'best')).toBe('7');
+    d.sync.stop();
+  });
+
+  it('refuses a prefix wider than the game\'s own, at creation', () => {
+    const make = (keys: string[], game = GAME) => () => kitDevice({}, game, keys);
+    for (const bad of ['*', 'arc*', 'arcade-kit:*', 'arcade-kit:other-game:*', 'arcade-kit:star-catch:Ana:*', 'arcade-kit:saves:*']) {
+      expect(make([bad]), bad).toThrow(/too wide/);
+    }
+    expect(make(['arcade-kit:star-catch:*'])).not.toThrow();
+    expect(make(['mygame:*'], 'mygame')).not.toThrow();
+    expect(make(['arcade-kit:saves:*'], 'saves')).not.toThrow();
+  });
+
+  it('a non-kit prefix syncs only <prefix><player>:<key>', async () => {
+    const d = kitDevice({ 'mygame:Ana:slot1': '1', 'mygame:slot1': '2' }, 'mygame', ['mygame:*']);
+    await d.sync.link(server.newCode(), 'Tablet');
+    expect([...server.slots.keys()]).toEqual(['mygame:Ana:slot1']);
+    d.sync.stop();
   });
 
   it('caps a huge retry-after', async () => {

@@ -33,7 +33,9 @@ export interface SaveSyncOptions {
   /**
    * The localStorage keys to sync. An entry ending in `*` is a prefix: a kit game that saves through
    * `arcade.save` keeps its saves under `arcade-kit:<gameId>:<player>:<key>`, so `arcade-kit:star-catch:*`
-   * syncs them all. Values that are not JSON objects (a number, a string) are wrapped for the server and
+   * syncs them all. A prefix syncs only `<prefix><player>:<key>`, with something on each side of the first
+   * `:` after the prefix; list any other key exactly. A kit prefix must be the game's own
+   * (`arcade-kit:<game>:*`); a prefix that could match `arcade-kit:` keys of other games throws. Values that are not JSON objects (a number, a string) are wrapped for the server and
    * come back as the exact string the game stored.
    */
   keys: string[];
@@ -151,7 +153,22 @@ function view(raw: string): unknown {
 class LinkLost extends Error {}
 class Retry extends Error {}
 
+function checkPrefixes(opts: SaveSyncOptions): void {
+  const own = `arcade-kit:${opts.game}:`;
+  for (const k of opts.keys) {
+    if (!k.endsWith('*')) continue;
+    const p = k.slice(0, -1);
+    const kit = 'arcade-kit:';
+    // Too broad (`*`, `arc*`) or inside the kit's area but not this game's: other games' saves and link states.
+    const reachesKit = kit.startsWith(p) || (p.startsWith(kit) && p !== own);
+    if (reachesKit) {
+      throw new Error(`save sync: the prefix "${k}" is too wide; use "${own}*" for this game or a prefix outside "arcade-kit:"`);
+    }
+  }
+}
+
 export function createSaveSync(opts: SaveSyncOptions): SaveSync {
+  checkPrefixes(opts);
   if (!opts.apiBase) return inertSync();
   const storage: SaveStorage = opts.storage ?? localStorage;
   const doFetch: typeof fetch = opts.fetch ?? ((...a) => fetch(...a));
@@ -186,7 +203,10 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
   function matches(key: string): boolean {
     if (key === stateKey) return false;
     if (exact.includes(key)) return true;
-    return prefixes.some((p) => key.startsWith(p) && key.indexOf(':', p.length) > p.length);
+    return prefixes.some((p) => {
+      const i = key.indexOf(':', p.length);
+      return key.startsWith(p) && i > p.length && i < key.length - 1;
+    });
   }
 
   /** Every key to look at now: the exact keys, plus stored keys under a prefix. */
