@@ -82,17 +82,18 @@ import { createSaveSync } from './arcade/saves';
 
 const sync = createSaveSync({
   apiBase: 'https://accounts.example',  // the family's server address
-  game: 'math-cats',                    // the game's registered id
-  keys: ['mathcats_v3'],                // the localStorage keys to sync
+  game: 'star-catch',                   // the game's registered id (public/arcade.json)
+  keys: ['arcade-kit:star-catch:*'],    // localStorage keys to sync; a trailing * is a prefix
   owner: 'family',                      // or a profile id, or a function returning one
-  onRemoteChange: (key, value) => { /* a newer save arrived: reload the game's state */ },
+  onRemoteChange: (key, value) => { /* a newer save arrived and is in storage: reload the game's state from it */ },
   onConflict: (key, copy) => { /* offer "Continue the other device's game?" */ },
 });
-sync.saveNow('mathcats_v3');            // after each save the game makes
 await sync.link('K7QZ4MWP', 'Kitchen iPad');  // once per device, with the code from a parent
 ```
 
-A parent opens the family page, chooses "Link a device" and reads out an 8-character code; it is typed once per device. After that saves sync quietly: the newest save wins, and the other one is kept for 30 days as a copy that `sync.keepCopy(copy.id)` makes the current save or `sync.dismissCopy(copy.id)` drops. For a plain HTML game, `npm run build:saves` makes `dist-saves/arcade-saves.js`; include it with a script tag and use `window.ArcadeSaves.createSaveSync`.
+**Kit games** save through `arcade.save`, which writes `arcade-kit:<gameId>:<player>:<key>` in localStorage, often a plain number or string. The prefix key above syncs all of them. The server only stores JSON objects, so the module wraps any other value and gives the game back the exact string it stored. The sync notices saves on its own (every 10 seconds, when the tab hides and when it closes). **Games with their own storage key** list it exactly, for example `keys: ['my-game-save']`, and call `sync.saveNow('my-game-save')` after each save.
+
+`onRemoteChange` must replace the game's in-memory state from the value: a game that keeps its old state in memory saves it again and overwrites the newer save. A parent opens the family page, chooses "Link a device" and reads out an 8-character code; it is typed once per device. After that saves sync quietly: the newest save wins, and the other one is kept for 30 days as a copy. `sync.keepCopy(copy.id)` makes the copy the current save (the save it replaces becomes a copy in turn; it rejects with `.code` `offline` when an unsent save cannot go up first) and `sync.dismissCopy(copy.id)` drops it. For a plain HTML game, `npm run build:saves` makes `dist-saves/arcade-saves.js`; include it with a script tag and use `window.ArcadeSaves.createSaveSync`.
 
 ## Rules for every game made here
 

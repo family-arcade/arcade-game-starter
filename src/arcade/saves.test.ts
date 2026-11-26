@@ -1,8 +1,8 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createSaveSync, type SaveCopy, type SaveStorage, type SaveSync } from './saves';
 
-const GAME = 'math-cats';
-const KEY = 'mathcats_v3';
+const GAME = 'star-catch';
+const KEY = 'arcade-kit:star-catch:Ana:progress';
 const API = 'https://accounts.test';
 
 // ---- A fake server that follows the contract's "Save slots" section ----
@@ -19,6 +19,8 @@ class FakeServer {
   seq = 0;
   n = 0;
   offline = false;
+  retryAfter = 7;
+  keepalives: boolean[] = [];
   rate = 0; // answer this many next PUTs with 429
   revoked = new Set<string>();
   puts: { base: number; value: any; sent_at?: number; at: number }[] = [];
@@ -62,11 +64,12 @@ class FakeServer {
       this.revoked.add(token);
       return this.json(204, null);
     }
+    if (method === 'PUT') this.keepalives.push((init as { keepalive?: boolean }).keepalive === true);
     const list = this.copies;
     if (method === 'PUT' && path.startsWith('/saves/')) {
       if (this.rate > 0) {
         this.rate -= 1;
-        return this.json(429, { error: { code: 'rate_limited', message: 'slow' } }, { 'retry-after': '7' });
+        return this.json(429, { error: { code: 'rate_limited', message: 'slow' } }, { 'retry-after': String(this.retryAfter) });
       }
       const key = decodeURIComponent(path.split('/')[3]);
       const now = Date.now();
@@ -127,13 +130,17 @@ function memoryStorage(): SaveStorage & { data: Map<string, string> } {
     getItem: (k) => (data.has(k) ? data.get(k)! : null),
     setItem: (k, v) => void data.set(k, v),
     removeItem: (k) => void data.delete(k),
+    get length() {
+      return data.size;
+    },
+    key: (i) => [...data.keys()][i] ?? null,
   };
 }
 
 interface Device {
   sync: SaveSync;
   storage: ReturnType<typeof memoryStorage>;
-  remote: object[];
+  remote: unknown[];
   conflicts: SaveCopy[];
   play(value: object): void;
   read(): any;
@@ -216,6 +223,135 @@ describe('save sync', () => {
     expect(b.conflicts.length).toBe(1);
     a.sync.stop();
     b.sync.stop();
+  });
+
+  it('keepCopy sends the current save first and the server keeps what it replaces (P1)', async () => {
+    const a = await linked({ cats: 3 });
+    await tick(3000);
+    a.play({ cats: 3, played: 'after link' });
+    await tick(60_000);
+    const t = await linked({ cats: 40 });
+    expect(t.conflicts.map((c) => c.value)).toEqual([{ cats: 40 }]);
+    expect(t.read()).toEqual({ cats: 3, played: 'after link' });
+    await t.sync.keepCopy(t.conflicts[0].id);
+    await tick(3000);
+    expect(server.slots.get(KEY)?.value).toEqual({ cats: 40 });
+    expect((server.copies.get(KEY) ?? []).map((c) => c.value)).toEqual([{ cats: 3, played: 'after link' }]);
+    expect(t.conflicts).toHaveLength(1); // the replaced save is not announced as a new prompt
+    a.sync.stop();
+    t.sync.stop();
+  });
+
+  it('keepCopy over a save not sent yet keeps that save too (P4)', async () => {
+    const a = await linked({ n: 1 });
+    const b = await linked();
+    await tick(3000);
+    server.offline = true;
+    b.play({ who: 'B' });
+    await tick(1000);
+    a.play({ who: 'A' });
+    server.offline = false;
+    await a.sync.syncNow();
+    await b.sync.syncNow();
+    const id = b.conflicts[0].id;
+    b.play({ who: 'A', n: 3, note: 'played on after adopting' }); // not sent yet
+    await b.sync.keepCopy(id);
+    await tick(3000);
+    expect(server.slots.get(KEY)?.value).toEqual({ who: 'B' });
+    expect(JSON.stringify([...(server.copies.get(KEY) ?? [])])).toContain('played on after adopting');
+    a.sync.stop();
+    b.sync.stop();
+  });
+
+  it('keepCopy offline changes nothing and says so', async () => {
+    const a = await linked({ n: 1 });
+    const b = await linked();
+    await tick(3000);
+    server.offline = true;
+    b.play({ who: 'B' });
+    await tick(1000);
+    a.play({ who: 'A' });
+    server.offline = false;
+    await a.sync.syncNow();
+    await b.sync.syncNow();
+    const id = b.conflicts[0].id;
+    b.play({ note: 'unsent' });
+    server.offline = true;
+    await expect(b.sync.keepCopy(id)).rejects.toMatchObject({ code: 'offline' });
+    expect(b.read()).toEqual({ note: 'unsent' });
+    a.sync.stop();
+    b.sync.stop();
+  });
+
+  it('a save made during a clean PUT still goes up (P11)', async () => {
+    const a = await linked({ n: 1 });
+    await tick(3000);
+    let release!: () => void;
+    server.gate = { match: 'PUT /saves', wait: new Promise<void>((r) => (release = r)) };
+    a.play({ n: 2 });
+    await tick(10);
+    a.play({ n: 3 }); // saved while n:2 is on the wire
+    release();
+    await tick(15_000);
+    expect(server.slots.get(KEY)?.value).toEqual({ n: 3 });
+    a.sync.stop();
+  });
+
+  it('syncs a kit game\'s keys by prefix, wraps non-object values and returns the exact string', async () => {
+    const prefix = 'arcade-kit:star-catch:Ana:';
+    const make = (seed: Record<string, string>) => {
+      const storage = memoryStorage();
+      for (const [k, v] of Object.entries(seed)) storage.setItem(k, v);
+      const remote: [string, unknown][] = [];
+      const sync = createSaveSync({
+        apiBase: API, game: GAME, keys: ['arcade-kit:star-catch:*'], owner: 'family', storage,
+        fetch: server.fetch as unknown as typeof fetch, onRemoteChange: (k, v) => void remote.push([k, v]),
+      });
+      return { storage, sync, remote };
+    };
+    const a = make({ [prefix + 'best']: '12', [prefix + 'name']: '"Ana"', [prefix + 'run']: '{"level":4}', 'other-game': '5' });
+    await a.sync.link(server.newCode(), 'A');
+    expect(server.slots.get(prefix + 'best')?.value).toEqual({ _arcadeRaw: '12' });
+    expect(server.slots.get(prefix + 'run')?.value).toEqual({ level: 4 });
+    expect(server.slots.has('other-game')).toBe(false);
+    const b = make({});
+    await b.sync.link(server.newCode(), 'B');
+    expect(b.storage.getItem(prefix + 'best')).toBe('12');
+    expect(b.storage.getItem(prefix + 'name')).toBe('"Ana"');
+    expect(b.storage.getItem(prefix + 'run')).toBe('{"level":4}');
+    expect(b.remote).toContainEqual([prefix + 'best', 12]);
+    // a later save through the game's own storage call is noticed without saveNow
+    a.storage.setItem(prefix + 'best', '15');
+    await tick(12_000);
+    expect(server.slots.get(prefix + 'best')?.value).toEqual({ _arcadeRaw: '15' });
+    a.sync.stop();
+    b.sync.stop();
+  });
+
+  it('caps a huge retry-after', async () => {
+    const a = await linked({ n: 1 });
+    server.rate = 1;
+    server.retryAfter = 86_400;
+    a.play({ n: 2 });
+    await tick(2100);
+    await tick(11 * 60_000);
+    expect(server.slots.get(KEY)?.value).toEqual({ n: 2 });
+    a.sync.stop();
+  });
+
+  it('sends the save when the page closes with keepalive', async () => {
+    const a = await linked({ n: 1 });
+    await tick(3000);
+    server.keepalives.length = 0;
+    a.play({ n: 2 });
+    window.dispatchEvent(new Event('pagehide'));
+    await tick(10);
+    expect(server.slots.get(KEY)?.value).toEqual({ n: 2 });
+    expect(server.keepalives).toEqual([true]);
+    a.play({ n: 3 });
+    await tick(5000);
+    expect(server.keepalives).toEqual([true, false]);
+    a.sync.stop();
   });
 
   it('an offline edit syncs later', async () => {

@@ -11,6 +11,9 @@ export interface SaveStorage {
   getItem(key: string): string | null;
   setItem(key: string, value: string): void;
   removeItem(key: string): void;
+  /** Needed only for prefix keys ("name*"); localStorage has both. */
+  readonly length?: number;
+  key?(index: number): string | null;
 }
 
 /** A copy of a save that lost a clash, kept by the server for 30 days. */
@@ -18,15 +21,21 @@ export interface SaveCopy {
   id: string;
   client_at: number;
   device_name: string | null;
-  value: object;
+  /** The saved value: the parsed JSON, or the raw string when it was not JSON. */
+  value: unknown;
 }
 
 export interface SaveSyncOptions {
   /** Base address of the accounts service, e.g. "https://accounts.example". Empty or missing: sync stays fully off (no requests, no timers). */
   apiBase?: string;
-  /** The game's registered id, e.g. "math-cats". */
+  /** The game's registered id, e.g. "star-catch". */
   game: string;
-  /** The localStorage keys to sync, e.g. ["mathcats_v3"]. */
+  /**
+   * The localStorage keys to sync. An entry ending in `*` is a prefix: a kit game that saves through
+   * `arcade.save` keeps its saves under `arcade-kit:<gameId>:<player>:<key>`, so `arcade-kit:star-catch:*`
+   * syncs them all. Values that are not JSON objects (a number, a string) are wrapped for the server and
+   * come back as the exact string the game stored.
+   */
   keys: string[];
   /** "family", a profile id, or a function returning one. */
   owner: string | (() => string);
@@ -34,7 +43,7 @@ export interface SaveSyncOptions {
   fetch?: typeof fetch;
   now?: () => number;
   /** A newer save arrived and is now in storage: the game reloads its state. */
-  onRemoteChange?(key: string, value: object): void;
+  onRemoteChange?(key: string, value: unknown): void;
   /** A save lost a clash and the server kept it as a copy the game can offer. */
   onConflict?(key: string, copy: SaveCopy): void;
 }
@@ -50,7 +59,11 @@ export interface SaveSync {
   /** Send changes and pull now. */
   syncNow(): Promise<void>;
   conflicts(key: string): Promise<SaveCopy[]>;
-  /** Makes the copy the current save, then dismisses it. */
+  /**
+   * Makes the copy the current save, then dismisses it. The save it replaces (and any unsent one) is
+   * kept by the server as a new copy. Rejects with `.code` "offline" when an unsent save cannot be sent
+   * first; nothing changes then.
+   */
   keepCopy(id: string): Promise<void>;
   dismissCopy(id: string): Promise<void>;
   stop(): void;
@@ -89,7 +102,7 @@ interface SlotJson {
   owner: string;
   game: string;
   key: string;
-  value: object;
+  value: unknown;
   revision: number;
 }
 
@@ -104,6 +117,36 @@ const MIN_PUT_GAP_MS = 2000;
 const TICK_MS = 10_000;
 const PULL_EVERY_MS = 30_000;
 const MAX_BACKOFF_MS = 60_000;
+const MAX_RETRY_AFTER_S = 600;
+const KEEPALIVE_MAX_BYTES = 60_000;
+const RAW = '_arcadeRaw';
+
+/** What the server stores: an object stays as it is; anything else is wrapped with its exact string. */
+function toWire(raw: string): object {
+  try {
+    const v = JSON.parse(raw);
+    if (v && typeof v === 'object' && !Array.isArray(v) && !(RAW in v)) return v;
+  } catch {
+    /* not JSON: wrapped below */
+  }
+  return { [RAW]: raw };
+}
+
+/** The exact string to put back in storage. */
+function fromWire(value: unknown): string {
+  const v = value as Record<string, unknown> | null;
+  if (v && typeof v === 'object' && Object.keys(v).length === 1 && typeof v[RAW] === 'string') return v[RAW] as string;
+  return JSON.stringify(value);
+}
+
+/** What the game is told: the parsed save, or the raw string when it was not JSON. */
+function view(raw: string): unknown {
+  try {
+    return JSON.parse(raw);
+  } catch {
+    return raw;
+  }
+}
 
 class LinkLost extends Error {}
 class Retry extends Error {}
@@ -120,14 +163,37 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
   let stopped = false;
   let running: Promise<void> | null = null;
   let rerun: { force: boolean; pull: boolean } | null = null;
+  let rerunDone: Promise<void> | null = null;
+  let rerunResolve: ((p: Promise<void>) => void) | null = null;
   let fails = 0;
   let backoffUntil = 0;
   let rateUntil = 0;
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   const pushTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const lastPut = new Map<string, number>();
-  const copies = new Map<string, { key: string; copy: SaveCopy }>();
+  const copies = new Map<string, { key: string; copy: SaveCopy & { raw?: string } }>();
   let ticks = 0;
+  let leaving = false;
+  let quiet = false;
+  const prefixes = opts.keys.filter((k) => k.endsWith('*')).map((k) => k.slice(0, -1));
+  const exact = opts.keys.filter((k) => !k.endsWith('*'));
+
+  function matches(key: string): boolean {
+    return exact.includes(key) || prefixes.some((p) => key.startsWith(p));
+  }
+
+  /** Every key to look at now: the exact keys, plus stored keys under a prefix. */
+  function watched(): string[] {
+    const out = new Set(exact);
+    if (prefixes.length && storage.key && typeof storage.length === 'number') {
+      for (let i = 0; i < storage.length; i++) {
+        const k = storage.key(i);
+        if (k !== null && k !== stateKey && matches(k)) out.add(k);
+      }
+    }
+    for (const k of link ? Object.keys(link.keys) : []) if (matches(k)) out.add(k);
+    return [...out];
+  }
 
   function readLink(): LinkState | null {
     try {
@@ -163,16 +229,6 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     return st;
   }
 
-  function parseObject(raw: string | null): object | null {
-    if (raw == null) return null;
-    try {
-      const v = JSON.parse(raw);
-      return v && typeof v === 'object' && !Array.isArray(v) ? v : null;
-    } catch {
-      return null;
-    }
-  }
-
   /** Notices a local change by comparing storage with the last value seen. */
   function detect(key: string): void {
     if (!link) return;
@@ -180,7 +236,7 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     const cur = storage.getItem(key);
     if (cur === st.seen) return;
     st.seen = cur;
-    if (cur === st.sent || parseObject(cur) === null) return;
+    if (cur === st.sent || cur === null) return;
     st.at = now();
     st.dirty = true;
     st.bad = null;
@@ -196,7 +252,9 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     if (auth && link) headers.authorization = 'Bearer ' + link.token;
     let res: Response;
     try {
-      res = await doFetch(base + path, { method, headers, body: body === undefined ? undefined : JSON.stringify(body) });
+      const text = body === undefined ? undefined : JSON.stringify(body);
+      const keepalive = leaving && method === 'PUT' && text !== undefined && text.length < KEEPALIVE_MAX_BYTES;
+      res = await doFetch(base + path, { method, headers, body: text, ...(keepalive ? { keepalive: true } : {}) });
     } catch {
       throw new Retry('offline');
     }
@@ -209,7 +267,7 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
       }
     }
     const ra = Number(res.headers.get('retry-after'));
-    const reply: Reply = { status: res.status, body: json, retryAfter: Number.isFinite(ra) && ra > 0 ? ra : null };
+    const reply: Reply = { status: res.status, body: json, retryAfter: Number.isFinite(ra) && ra > 0 ? Math.min(ra, MAX_RETRY_AFTER_S) : null };
     const code = json?.error?.code;
     if (res.status === 401 && auth && (code === 'token_revoked' || code === 'invalid_token')) {
       clearLink();
@@ -244,7 +302,7 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     const st = keyState(key);
     if (!st.dirty || st.bad === storage.getItem(key)) return;
     const cur = storage.getItem(key)!;
-    const value = parseObject(cur)!;
+    const value = toWire(cur);
     const res = await api('PUT', slotPath(key, false), {
       owner: st.owner,
       base_revision: st.rev,
@@ -266,14 +324,14 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     detect(key);
     if (note?.kept === 'theirs') {
       if (!changed) {
-        const raw = JSON.stringify(slot.value);
+        const raw = fromWire(slot.value);
         storage.setItem(key, raw);
         st.rev = slot.revision;
         st.sent = raw;
         st.seen = raw;
         st.dirty = false;
         persist();
-        opts.onRemoteChange?.(key, slot.value);
+        opts.onRemoteChange?.(key, view(raw));
       }
       // A newer local save keeps its old base: the next PUT clashes again and the
       // server keeps the other device's value as a copy, instead of overwriting it.
@@ -289,7 +347,7 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
   }
 
   async function announce(key: string, note: ConflictNote): Promise<void> {
-    if (!opts.onConflict) return;
+    if (!opts.onConflict || quiet) return;
     let list: SaveCopy[] = [];
     try {
       list = await listCopies(key);
@@ -303,11 +361,12 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
   async function listCopies(key: string): Promise<SaveCopy[]> {
     const res = await api('GET', slotPath(key, true));
     if (res.status !== 200) return [];
-    const out: SaveCopy[] = (res.body.conflicts ?? []).map((c: any) => ({
+    const out: (SaveCopy & { raw: string })[] = (res.body.conflicts ?? []).map((c: any) => ({
       id: c.id,
       client_at: c.client_at,
       device_name: c.device_name ?? null,
-      value: c.value,
+      value: view(fromWire(c.value)),
+      raw: fromWire(c.value),
     }));
     for (const c of out) copies.set(c.id, { key, copy: c });
     return out;
@@ -319,19 +378,19 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
       const res = await api('GET', `/saves?after=${link!.cursor}`);
       if (res.status !== 200) throw new Retry('pull failed');
       for (const s of res.body.slots as SlotJson[]) {
-        if (s.game !== opts.game || !opts.keys.includes(s.key) || s.owner !== owner()) continue;
+        if (s.game !== opts.game || !matches(s.key) || s.owner !== owner()) continue;
         detect(s.key);
         const st = keyState(s.key);
         // Never adopt over a save that is not on the server yet: it goes up first.
         if (isDirty(s.key) || s.revision <= st.rev) continue;
-        const raw = JSON.stringify(s.value);
+        const raw = fromWire(s.value);
         storage.setItem(s.key, raw);
         st.rev = s.revision;
         st.sent = raw;
         st.seen = raw;
         st.dirty = false;
         st.bad = null;
-        opts.onRemoteChange?.(s.key, s.value);
+        opts.onRemoteChange?.(s.key, view(raw));
       }
       link!.cursor = res.body.cursor;
       more = res.body.more === true;
@@ -340,7 +399,7 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
   }
 
   async function cycle(force: boolean, doPull: boolean): Promise<void> {
-    for (const key of opts.keys) {
+    for (const key of watched()) {
       if (!link) return;
       detect(key);
       if (!isDirty(key) || keyState(key).bad === storage.getItem(key)) continue;
@@ -359,7 +418,8 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     if (!link || stopped) return Promise.resolve();
     if (running) {
       rerun = { force: (rerun?.force ?? false) || force, pull: (rerun?.pull ?? false) || doPull };
-      return running;
+      rerunDone ??= new Promise<void>((r) => (rerunResolve = r));
+      return rerunDone;
     }
     if (now() < rateUntil || (!force && now() < backoffUntil)) {
       scheduleRetry();
@@ -383,8 +443,11 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
       } finally {
         running = null;
         const again = rerun;
+        const resolve = rerunResolve;
         rerun = null;
-        if (again) void run(again.force, again.pull);
+        rerunDone = null;
+        rerunResolve = null;
+        if (again) resolve?.(run(again.force, again.pull));
       }
     })();
     return running;
@@ -413,7 +476,7 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
 
   function checkAll(): void {
     if (!link) return;
-    for (const key of opts.keys) {
+    for (const key of watched()) {
       detect(key);
       if (isDirty(key)) schedulePush(key);
     }
@@ -430,7 +493,10 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
   };
   const onPageHide = (): void => {
     checkAll();
-    void run(true, false);
+    leaving = true;
+    void run(true, false).finally(() => {
+      leaving = false;
+    });
   };
   const timer = setInterval(() => {
     if (!link) return;
@@ -463,9 +529,9 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
       // A save that exists before linking is older than anything the family
       // already stored: the stored game wins and this one is kept as a copy,
       // so a wiped device never overwrites progress with an empty game.
-      for (const key of opts.keys) {
+      for (const key of watched()) {
         const cur = storage.getItem(key);
-        if (parseObject(cur) === null) continue;
+        if (cur === null) continue;
         const st = keyState(key);
         st.seen = cur;
         st.at = 0;
@@ -492,41 +558,9 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
       persist();
     },
     syncNow: () => run(true, true),
-    async conflicts(key) {
-      if (!link) return [];
-      try {
-        return await listCopies(key);
-      } catch {
-        return [];
-      }
-    },
-    async keepCopy(id) {
-      if (!link) return;
-      let hit = copies.get(id);
-      if (!hit) {
-        for (const key of opts.keys) {
-          await this.conflicts(key);
-          hit = copies.get(id);
-          if (hit) break;
-        }
-      }
-      if (!hit) return;
-      const { key, copy } = hit;
-      storage.setItem(key, JSON.stringify(copy.value));
-      detect(key); // a new local save, so it wins the next write
-      await this.dismissCopy(id);
-      opts.onRemoteChange?.(key, copy.value);
-      saveSoon(key);
-    },
-    async dismissCopy(id) {
-      copies.delete(id);
-      if (!link) return;
-      try {
-        await api('DELETE', `/saves/conflicts/${encodeURIComponent(id)}`);
-      } catch (e) {
-        if (!(e instanceof Retry)) throw e;
-      }
-    },
+    conflicts: (key) => conflictsOf(key),
+    keepCopy: (id) => keep(id),
+    dismissCopy: (id) => dismiss(id),
     stop() {
       stopped = true;
       clearInterval(timer);
@@ -538,9 +572,71 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     },
   };
 
-  function saveSoon(key: string): void {
-    if (isDirty(key)) schedulePush(key);
+  async function conflictsOf(key: string): Promise<SaveCopy[]> {
+    if (!link) return [];
+    try {
+      return await listCopies(key);
+    } catch {
+      return [];
+    }
+  }
+
+  async function dismiss(id: string): Promise<void> {
+    copies.delete(id);
+    if (!link) return;
+    try {
+      await api('DELETE', `/saves/conflicts/${encodeURIComponent(id)}`);
+    } catch (e) {
+      if (!(e instanceof Retry) && !(e instanceof LinkLost)) throw e;
+    }
+  }
+
+  async function keep(id: string): Promise<void> {
+    if (!link) return;
+    let hit = copies.get(id);
+    if (!hit) {
+      for (const key of watched()) {
+        await conflictsOf(key);
+        hit = copies.get(id);
+        if (hit) break;
+      }
+    }
+    if (!hit || !link) return;
+    // The current save goes up first, so replacing it never loses it.
+    quiet = true;
+    try {
+      await keepFlow(id, hit.key, hit.copy);
+    } finally {
+      quiet = false;
+    }
+  }
+
+  async function keepFlow(id: string, key: string, copy: SaveCopy & { raw?: string }): Promise<void> {
+    detect(key);
+    if (isDirty(key)) {
+      await run(true, false);
+      detect(key);
+      if (!link) return;
+      if (isDirty(key)) {
+        const err = new Error('the save in progress could not be sent yet') as Error & { code?: string };
+        err.code = 'offline';
+        throw err;
+      }
+    }
+    const st = keyState(key);
+    const raw = copy.raw ?? fromWire(copy.value);
+    storage.setItem(key, raw);
+    st.seen = raw;
+    st.at = now();
+    st.dirty = true;
+    st.bad = null;
+    // An old base makes the next write a clash that the restored save wins on time:
+    // the server keeps the save it replaces as a copy.
+    st.rev = Math.max(0, st.rev - 1);
     persist();
+    opts.onRemoteChange?.(key, view(raw));
+    await run(true, false);
+    if (!isDirty(key)) await dismiss(id);
   }
 }
 
