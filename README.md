@@ -209,6 +209,12 @@ first press), `ak-pause-error`, `ak-pause-status`, and for panels `ak-pause-laye
 `ak-pause-layer-body` and `ak-pause-back`. Keep the button in its corner: the place is
 the same in every game.
 
+## Save sync
+
+A game can keep its saved progress on a family accounts server, so it follows a child from the tablet to the laptop and comes back after a wiped browser. It is optional and off until the game gives the server's address (`apiBase`). Offline, the game plays as always.
+
+A parent links each device once: on the family page choose "Link a device", then type the 8-character code on the child's device. After that saves sync quietly. When two devices both played offline, the newest save is kept and the other is offered as "Continue the other device's game?". For a game that is not built from this kit, `npm run build:saves` makes one script file (`dist-saves/arcade-saves.js`) to include with a script tag. The steps for a helper are in `AGENTS.md`.
+
 ## Dev tools
 
 Every look-and-tune page (a sample page comes with the template) is listed on

@@ -26,7 +26,7 @@ Write for a child of about 8 to 12, often read aloud by a grown-up. Use short se
 
 ## What is here
 
-- `src/arcade/` is the **arcade kit**: the only door between the game and the arcade. Import `arcade` from `./arcade` and nothing else from that folder. Do not edit it. `scripts/kit-alone.test.mjs` checks that the kit type-checks when copied on its own; keep it passing.
+- `src/arcade/` is the **arcade kit**: the only door between the game and the arcade. Import from `./arcade` only (`arcade`, and `createSaveSync` for save sync), never from the files inside it. Do not edit it. `scripts/kit-alone.test.mjs` checks that the kit type-checks when copied on its own; keep it passing.
 - `src/game/rules.ts` is the game's rules: pure code, no screen, no network, seeded random numbers. `step(world, dt, inputs)` returns the next world. It holds a tiny example of the pattern (`World`, `createWorld`, `step`) with a test in `rules.test.ts`; replace it with the real game.
 - `src/game/draw.ts` paints a world on a `<canvas>` (an empty stub until there is a game).
 - `src/main.ts` wires it together: page, keyboard and touch, play together. Today it is only the start page (title, who is playing, Play together, a card) and a Play button that shows the empty playfield with the pause button.
@@ -73,9 +73,31 @@ panel.onRoom((room) => {               // room is null when we leave
 
 Play together is up to 4 devices, host-authoritative: the host runs the rules and sends the world; guests send only their input. Messages are plain JSON objects, at most 16 KB each. Keep them small (send positions and scores, not pictures).
 
+## Save sync (optional)
+
+Saves can follow a child from one device to another and survive a wiped browser, when the family has a family accounts server. It is off until the game passes `apiBase`: without it there are no requests and no timers, and the game's own storage stays the source of truth.
+
+```ts
+import { createSaveSync } from './arcade';
+
+const sync = createSaveSync({
+  apiBase: 'https://accounts.example',  // the family's server address
+  game: 'star-catch',                   // the game's registered id (public/arcade.json)
+  keys: ['arcade-kit:star-catch:*'],    // localStorage keys to sync; a trailing * is a prefix (see below)
+  owner: 'family',                      // or a profile id, or a function returning one
+  onRemoteChange: (key, value) => { /* a newer save arrived and is in storage: reload the game's state from it */ },
+  onConflict: (key, copy) => { /* offer "Continue the other device's game?" */ },
+});
+await sync.link('K7QZ4MWP', 'Kitchen iPad');  // once per device, with the code from a parent
+```
+
+**Kit games** save through `arcade.save`, which writes `arcade-kit:<gameId>:<player>:<key>` in localStorage, often a plain number or string. The prefix key above syncs every `<player>:<key>` save; the kit's `player` key (who is playing) stays on its device. The kit's 100 KB budget counts other players' synced saves too. The server only stores JSON objects, so the module wraps any other value and gives the game back the exact string it stored. The sync notices saves on its own (every 10 seconds, when the tab hides and when it closes). A prefix (an entry ending in `*`) syncs only `<prefix><player>:<key>`, with text on both sides of the first `:` after the prefix, so under `mygame:*` the key `mygame:Ana:slot1` syncs and `mygame:slot1` does not; list other keys exactly. A kit prefix must be the game's own (`arcade-kit:<gameId>:*`); a wider one throws when the sync is created. **Games with their own storage key** list it exactly, for example `keys: ['my-game-save']`, and call `sync.saveNow('my-game-save')` after each save.
+
+`onRemoteChange` must replace the game's in-memory state from the value: a game that keeps its old state in memory saves it again and overwrites the newer save. A parent opens the family page, chooses "Link a device" and reads out an 8-character code; it is typed once per device. After that saves sync quietly: the newest save wins, and the other one is kept for 30 days as a copy. `sync.keepCopy(copy.id)` makes the copy the current save (the save it replaces becomes a copy in turn; it rejects with `.code` `offline` when an unsent save cannot go up first) and `sync.dismissCopy(copy.id)` drops it. For a plain HTML game, `npm run build:saves` makes `dist-saves/arcade-saves.js`; include it with a script tag and use `window.ArcadeSaves.createSaveSync`.
+
 ## Rules for every game made here
 
-1. **Nothing from other websites.** Never fetch or load anything from outside: no CDNs, web fonts, analytics, ads, trackers, remote images, sounds or scripts. Everything is bundled (`npm install` the library, or draw it in code). The only network traffic is the kit's play-together connection.
+1. **Nothing from other websites.** Never fetch or load anything from outside: no CDNs, web fonts, analytics, ads, trackers, remote images, sounds or scripts. Everything is bundled (`npm install` the library, or draw it in code). The only network traffic is the kit's play-together connection (and the family's accounts server, only when save sync is switched on).
 2. **No links out, no pop-ups.** The game never navigates to another site. Use `arcade.backToArcade()` to go back.
 3. **No chat and no free text shared with other players.** The only text players share is their player name (the kit handles it). Messages between players carry game state only.
 4. **Works on an iPad and with a keyboard.** Every action is tappable (48 px or bigger) and has a keyboard way. Touch and drag must work on a canvas (`touch-action: none`). Keep a visible `:focus-visible` outline.

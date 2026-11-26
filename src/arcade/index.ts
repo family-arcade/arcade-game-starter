@@ -67,6 +67,9 @@ export type { PauseMenu, PauseMenuOptions, PauseItem } from './pause';
 export type { KitKey } from './words';
 export { DEFAULT_PLAYER } from './player';
 export { encodeHandoff, decodeHandoff };
+// Save sync is optional and separate from `arcade`, so games that never call it don't bundle it.
+export { createSaveSync } from './saves';
+export type { SaveSync, SaveSyncOptions, SaveCopy, SaveStorage } from './saves';
 
 const gameId: string = manifest.id;
 if (!/^[a-z0-9][a-z0-9-]{0,30}[a-z0-9]$|^[a-z0-9]$/.test(gameId)) {
