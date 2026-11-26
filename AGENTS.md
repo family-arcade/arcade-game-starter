@@ -73,9 +73,30 @@ panel.onRoom((room) => {               // room is null when we leave
 
 Play together is up to 4 devices, host-authoritative: the host runs the rules and sends the world; guests send only their input. Messages are plain JSON objects, at most 16 KB each. Keep them small (send positions and scores, not pictures).
 
+## Save sync (optional)
+
+Saves can follow a child from one device to another and survive a wiped browser, when the family has a family accounts server. It is off until the game passes `apiBase`: without it there are no requests and no timers, and the game's own storage stays the source of truth.
+
+```ts
+import { createSaveSync } from './arcade/saves';
+
+const sync = createSaveSync({
+  apiBase: 'https://accounts.example',  // the family's server address
+  game: 'math-cats',                    // the game's registered id
+  keys: ['mathcats_v3'],                // the localStorage keys to sync
+  owner: 'family',                      // or a profile id, or a function returning one
+  onRemoteChange: (key, value) => { /* a newer save arrived: reload the game's state */ },
+  onConflict: (key, copy) => { /* offer "Continue the other device's game?" */ },
+});
+sync.saveNow('mathcats_v3');            // after each save the game makes
+await sync.link('K7QZ4MWP', 'Kitchen iPad');  // once per device, with the code from a parent
+```
+
+A parent opens the family page, chooses "Link a device" and reads out an 8-character code; it is typed once per device. After that saves sync quietly: the newest save wins, and the other one is kept for 30 days as a copy that `sync.keepCopy(copy.id)` makes the current save or `sync.dismissCopy(copy.id)` drops. For a plain HTML game, `npm run build:saves` makes `dist-saves/arcade-saves.js`; include it with a script tag and use `window.ArcadeSaves.createSaveSync`.
+
 ## Rules for every game made here
 
-1. **Nothing from other websites.** Never fetch or load anything from outside: no CDNs, web fonts, analytics, ads, trackers, remote images, sounds or scripts. Everything is bundled (`npm install` the library, or draw it in code). The only network traffic is the kit's play-together connection.
+1. **Nothing from other websites.** Never fetch or load anything from outside: no CDNs, web fonts, analytics, ads, trackers, remote images, sounds or scripts. Everything is bundled (`npm install` the library, or draw it in code). The only network traffic is the kit's play-together connection (and the family's accounts server, only when save sync is switched on).
 2. **No links out, no pop-ups.** The game never navigates to another site. Use `arcade.backToArcade()` to go back.
 3. **No chat and no free text shared with other players.** The only text players share is their player name (the kit handles it). Messages between players carry game state only.
 4. **Works on an iPad and with a keyboard.** Every action is tappable (48 px or bigger) and has a keyboard way. Touch and drag must work on a canvas (`touch-action: none`). Keep a visible `:focus-visible` outline.

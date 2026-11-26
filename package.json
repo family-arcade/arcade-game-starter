@@ -11,6 +11,7 @@
     "tools": "vite --mode tools",
     "notes": "node tools/notes/notes.mjs docs/mockups",
     "build": "tsc --noEmit && vite build",
+    "build:saves": "vite build -c vite.saves.config.ts",
     "preview": "vite preview",
     "test": "vitest run",
     "typecheck": "tsc --noEmit"

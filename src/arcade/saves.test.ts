@@ -1,0 +1,430 @@
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { createSaveSync, type SaveCopy, type SaveStorage, type SaveSync } from './saves';
+
+const GAME = 'math-cats';
+const KEY = 'mathcats_v3';
+const API = 'https://accounts.test';
+
+// ---- A fake server that follows the contract's "Save slots" section ----
+
+interface Slot { value: object; revision: number; at: number; device: string; seq: number }
+interface Copy { id: string; value: object; at: number; device: string }
+
+class FakeServer {
+  slots = new Map<string, Slot>();
+  copies = new Map<string, Copy[]>();
+  tokens = new Map<string, string>(); // token -> device id
+  names = new Map<string, string>();
+  codes = new Set<string>();
+  seq = 0;
+  n = 0;
+  offline = false;
+  rate = 0; // answer this many next PUTs with 429
+  revoked = new Set<string>();
+  puts: { base: number; value: any; sent_at?: number; at: number }[] = [];
+  gate: { match: string; wait: Promise<void> } | null = null;
+
+  newCode(): string {
+    const code = 'CODE' + ++this.n;
+    this.codes.add(code);
+    return code;
+  }
+
+  json(status: number, body: unknown, headers: Record<string, string> = {}): Response {
+    return new Response(body === null ? null : JSON.stringify(body), { status, headers });
+  }
+
+  fetch = async (url: string, init: RequestInit = {}): Promise<Response> => {
+    if (this.offline) throw new TypeError('network down');
+    const u = new URL(url);
+    const path = u.pathname.replace('/api/v1', '');
+    const method = init.method ?? 'GET';
+    const body = init.body ? JSON.parse(init.body as string) : null;
+    if (this.gate && method === this.gate.match.split(' ')[0] && path.startsWith(this.gate.match.split(' ')[1])) {
+      const g = this.gate;
+      this.gate = null;
+      await g.wait;
+    }
+    if (method === 'POST' && path === '/devices/link') {
+      if (!this.codes.delete(body.code)) return this.json(422, { error: { code: 'invalid_code', message: 'bad' } });
+      const id = 'dev' + ++this.n;
+      const token = 'dt_secret' + this.n;
+      this.tokens.set(token, id);
+      this.names.set(id, body.device_name);
+      return this.json(201, { device_token: token, device: { id, name: body.device_name }, family: { id: 'fam1', name: 'F' } });
+    }
+    const token = String((init.headers as Record<string, string>)?.authorization ?? '').replace('Bearer ', '');
+    const device = this.tokens.get(token);
+    if (!device || this.revoked.has(token)) {
+      return this.json(401, { error: { code: device ? 'token_revoked' : 'invalid_token', message: 'no' } });
+    }
+    if (method === 'DELETE' && path === '/devices/me') {
+      this.revoked.add(token);
+      return this.json(204, null);
+    }
+    const list = this.copies;
+    if (method === 'PUT' && path.startsWith('/saves/')) {
+      if (this.rate > 0) {
+        this.rate -= 1;
+        return this.json(429, { error: { code: 'rate_limited', message: 'slow' } }, { 'retry-after': '7' });
+      }
+      const key = decodeURIComponent(path.split('/')[3]);
+      const now = Date.now();
+      const at = Math.max(0, Math.min(body.client_at + (body.sent_at === undefined ? 0 : now - body.sent_at), now + 300_000));
+      this.puts.push({ base: body.base_revision, value: body.value, sent_at: body.sent_at, at });
+      const slot = this.slots.get(key);
+      const keep = (c: Copy) => {
+        const cs = list.get(key) ?? [];
+        if (JSON.stringify(slot?.value) === JSON.stringify(body.value)) return null;
+        cs.push(c);
+        list.set(key, cs.slice(-10));
+        return c;
+      };
+      const out = (s: Slot, conflict?: { id: string; kept: string }) =>
+        this.json(200, { slot: { owner: body.owner, game: GAME, key, value: s.value, revision: s.revision, client_at: s.at, seq: s.seq }, ...(conflict ? { conflict: { ...conflict, client_at: 0, device_name: null } } : {}) });
+      const write = (rev: number) => {
+        const s: Slot = { value: body.value, revision: rev, at, device, seq: ++this.seq };
+        this.slots.set(key, s);
+        return s;
+      };
+      if (!slot) return out(write(1));
+      if (slot.revision === body.base_revision) return out(write(slot.revision + 1));
+      if (slot.device === device && JSON.stringify(slot.value) === JSON.stringify(body.value)) return out(slot);
+      if (at >= slot.at) {
+        const c = keep({ id: 'c' + ++this.n, value: slot.value, at: slot.at, device: slot.device });
+        return out(write(slot.revision + 1), c ? { id: c.id, kept: 'yours' } : undefined);
+      }
+      const c = keep({ id: 'c' + ++this.n, value: body.value, at, device });
+      return out(slot, c ? { id: c.id, kept: 'theirs' } : undefined);
+    }
+    if (method === 'GET' && path === '/saves') {
+      const after = Number(u.searchParams.get('after'));
+      const slots = [...this.slots.entries()]
+        .filter(([, s]) => s.seq > after)
+        .map(([key, s]) => ({ owner: 'family', game: GAME, key, value: s.value, revision: s.revision, seq: s.seq }));
+      return this.json(200, { slots, cursor: this.seq, more: false });
+    }
+    if (method === 'GET' && path.startsWith('/saves/')) {
+      const key = decodeURIComponent(path.split('/')[3]);
+      const s = this.slots.get(key);
+      if (!s) return this.json(404, { error: { code: 'not_found', message: 'no' } });
+      const conflicts = (this.copies.get(key) ?? []).map((c) => ({ id: c.id, value: c.value, client_at: c.at, device_name: this.names.get(c.device) ?? null }));
+      return this.json(200, { slot: { key, revision: s.revision }, conflicts });
+    }
+    if (method === 'DELETE' && path.startsWith('/saves/conflicts/')) {
+      const id = path.split('/')[3];
+      for (const [k, cs] of this.copies) this.copies.set(k, cs.filter((c) => c.id !== id));
+      return this.json(204, null);
+    }
+    return this.json(404, { error: { code: 'not_found', message: 'no' } });
+  };
+}
+
+function memoryStorage(): SaveStorage & { data: Map<string, string> } {
+  const data = new Map<string, string>();
+  return {
+    data,
+    getItem: (k) => (data.has(k) ? data.get(k)! : null),
+    setItem: (k, v) => void data.set(k, v),
+    removeItem: (k) => void data.delete(k),
+  };
+}
+
+interface Device {
+  sync: SaveSync;
+  storage: ReturnType<typeof memoryStorage>;
+  remote: object[];
+  conflicts: SaveCopy[];
+  play(value: object): void;
+  read(): any;
+}
+
+function device(server: FakeServer, seed?: object): Device {
+  const storage = memoryStorage();
+  if (seed) storage.setItem(KEY, JSON.stringify(seed));
+  const d: Device = {
+    storage,
+    remote: [],
+    conflicts: [],
+    sync: createSaveSync({
+      apiBase: API,
+      game: GAME,
+      keys: [KEY],
+      owner: 'family',
+      storage,
+      fetch: server.fetch as unknown as typeof fetch,
+      onRemoteChange: (_k, v) => void d.remote.push(v),
+      onConflict: (_k, c) => void d.conflicts.push(c),
+    }),
+    play(value) {
+      storage.setItem(KEY, JSON.stringify(value));
+      d.sync.saveNow(KEY);
+    },
+    read: () => JSON.parse(storage.getItem(KEY) ?? 'null'),
+  };
+  return d;
+}
+
+const tick = (ms: number) => vi.advanceTimersByTimeAsync(ms);
+
+describe('save sync', () => {
+  let server: FakeServer;
+  let spies: ReturnType<typeof vi.spyOn>[];
+
+  beforeEach(() => {
+    vi.useFakeTimers();
+    vi.setSystemTime(1_700_000_000_000);
+    server = new FakeServer();
+    spies = (['log', 'info', 'warn', 'error', 'debug'] as const).map((m) => vi.spyOn(console, m).mockImplementation(() => {}));
+  });
+  afterEach(() => {
+    for (const s of spies) s.mockRestore();
+    vi.useRealTimers();
+  });
+
+  async function linked(seed?: object): Promise<Device> {
+    const d = device(server, seed);
+    await d.sync.link(server.newCode(), 'Tablet');
+    return d;
+  }
+
+  it('uploads existing local saves on the first link', async () => {
+    const a = await linked({ cats: 3 });
+    expect(a.sync.linked()).toBe(true);
+    expect(server.slots.get(KEY)?.value).toEqual({ cats: 3 });
+    expect(server.puts[0].base).toBe(0);
+    expect(server.puts[0].sent_at).toBe(Date.now());
+    a.sync.stop();
+  });
+
+  it('a second device gets the first one\'s save', async () => {
+    const a = await linked({ cats: 3 });
+    const b = await linked();
+    expect(b.read()).toEqual({ cats: 3 });
+    expect(b.remote).toEqual([{ cats: 3 }]);
+    a.sync.stop();
+    b.sync.stop();
+  });
+
+  it('an offline edit syncs later', async () => {
+    const a = await linked({ cats: 1 });
+    server.offline = true;
+    a.play({ cats: 2 });
+    await tick(5000);
+    expect(server.slots.get(KEY)?.value).toEqual({ cats: 1 });
+    server.offline = false;
+    await tick(70_000);
+    expect(server.slots.get(KEY)?.value).toEqual({ cats: 2 });
+    a.sync.stop();
+  });
+
+  describe('two devices that both played offline', () => {
+    async function pair() {
+      const a = await linked({ cats: 1 });
+      const b = await linked();
+      await tick(3000);
+      server.offline = true;
+      return { a, b };
+    }
+
+    it('the newer save wins and the older one is offered as a copy (loser syncs second)', async () => {
+      const { a, b } = await pair();
+      a.play({ who: 'A', n: 2 });
+      await tick(1000);
+      b.play({ who: 'B', n: 2 }); // newer
+      server.offline = false;
+      await a.sync.syncNow(); // clean write
+      await b.sync.syncNow(); // newer: wins, A's save becomes a copy
+      expect(server.slots.get(KEY)?.value).toEqual({ who: 'B', n: 2 });
+      expect(b.conflicts.map((c) => c.value)).toEqual([{ who: 'A', n: 2 }]);
+      await a.sync.syncNow(); // A pulls the winner
+      expect(a.read()).toEqual({ who: 'B', n: 2 });
+      a.sync.stop();
+      b.sync.stop();
+    });
+
+    it('the older save loses: the device adopts the winner and keepCopy brings its own back', async () => {
+      const { a, b } = await pair();
+      b.play({ who: 'B', n: 2 }); // older
+      await tick(1000);
+      a.play({ who: 'A', n: 2 }); // newer
+      server.offline = false;
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      expect(b.read()).toEqual({ who: 'A', n: 2 });
+      expect(b.remote).toContainEqual({ who: 'A', n: 2 });
+      expect(b.conflicts).toHaveLength(1);
+      expect(b.conflicts[0].value).toEqual({ who: 'B', n: 2 });
+
+      await b.sync.keepCopy(b.conflicts[0].id);
+      expect(b.read()).toEqual({ who: 'B', n: 2 });
+      await tick(3000);
+      expect(server.slots.get(KEY)?.value).toEqual({ who: 'B', n: 2 });
+      expect(await b.sync.conflicts(KEY)).not.toContainEqual(expect.objectContaining({ id: b.conflicts[0].id }));
+      await a.sync.syncNow();
+      expect(a.read()).toEqual({ who: 'B', n: 2 });
+      a.sync.stop();
+      b.sync.stop();
+    });
+
+    it('dismissCopy drops the copy and leaves the save alone', async () => {
+      const { a, b } = await pair();
+      b.play({ who: 'B' });
+      await tick(1000);
+      a.play({ who: 'A' });
+      server.offline = false;
+      await a.sync.syncNow();
+      await b.sync.syncNow();
+      const id = b.conflicts[0].id;
+      await b.sync.dismissCopy(id);
+      expect(await b.sync.conflicts(KEY)).toEqual([]);
+      expect(b.read()).toEqual({ who: 'A' });
+      a.sync.stop();
+      b.sync.stop();
+    });
+  });
+
+  it('a save made while a PUT is in flight keeps its old base after a "theirs" reply', async () => {
+    const a = await linked({ n: 1 });
+    const b = await linked();
+    await tick(3000);
+    server.offline = true;
+    b.play({ who: 'B1' }); // older
+    await tick(8000);
+    a.play({ who: 'A2' }); // newer
+    server.offline = false;
+    await a.sync.syncNow(); // the server holds A2 at revision 2
+
+    let release!: () => void;
+    server.gate = { match: 'PUT /saves', wait: new Promise<void>((r) => (release = r)) };
+    const sending = b.sync.syncNow();
+    await tick(10);
+    await tick(2000);
+    b.play({ who: 'B2' }); // the game saves again while B1 is on the wire
+    release();
+    await sending;
+
+    // B1 lost ("theirs"); the newer local save is kept, not replaced by the reply.
+    expect(b.read()).toEqual({ who: 'B2' });
+    expect(b.remote).toEqual([{ n: 1 }]);
+    await b.sync.syncNow();
+    const last = server.puts[server.puts.length - 1];
+    expect(last.value).toEqual({ who: 'B2' });
+    expect(last.base).toBe(1); // the old base, so the server judges it as a clash
+    // A's value was not overwritten silently: it is kept as a copy.
+    expect(server.copies.get(KEY)?.map((c) => c.value)).toContainEqual({ who: 'A2' });
+    a.sync.stop();
+    b.sync.stop();
+  });
+
+  it('a pull never overwrites a save that is not on the server yet', async () => {
+    const a = await linked({ n: 1 });
+    const b = await linked();
+    await tick(3000);
+    b.play({ n: 2 });
+    await tick(3000); // B's save is on the server
+    let release!: () => void;
+    server.gate = { match: 'GET /saves', wait: new Promise<void>((r) => (release = r)) };
+    const pulling = a.sync.syncNow();
+    await tick(10);
+    a.storage.setItem(KEY, JSON.stringify({ n: 'local only' })); // the game saves during the pull
+    release();
+    await pulling;
+    expect(a.read()).toEqual({ n: 'local only' });
+    expect(a.remote).toEqual([]);
+    a.sync.stop();
+    b.sync.stop();
+  });
+
+  it('honours retry-after on a 429', async () => {
+    const a = await linked({ n: 1 });
+    server.rate = 1;
+    const before = server.puts.length;
+    a.play({ n: 2 });
+    await tick(2100); // the debounce lets it go; the server answers 429, retry-after 7
+    expect(server.rate).toBe(0);
+    expect(server.puts.length).toBe(before);
+    await tick(6000);
+    expect(server.slots.get(KEY)?.value).toEqual({ n: 1 }); // still waiting for the 7 seconds
+    await tick(2000);
+    expect(server.slots.get(KEY)?.value).toEqual({ n: 2 });
+    a.sync.stop();
+  });
+
+  it('a revoked token clears the link and keeps the local save', async () => {
+    const a = await linked({ n: 1 });
+    for (const t of server.tokens.keys()) server.revoked.add(t);
+    a.play({ n: 2 });
+    await a.sync.syncNow();
+    expect(a.sync.linked()).toBe(false);
+    expect(a.storage.getItem(`arcade-kit:saves:${GAME}`)).toBeNull();
+    expect(a.read()).toEqual({ n: 2 });
+    a.sync.stop();
+  });
+
+  it('sends at most one PUT per key every 2 seconds', async () => {
+    const a = await linked({ n: 0 });
+    const before = server.puts.length;
+    for (let i = 1; i <= 5; i++) a.play({ n: i });
+    await tick(1900);
+    expect(server.puts.length - before).toBe(0); // the link's own PUT was under 2 s ago
+    await tick(300);
+    expect(server.puts.length - before).toBe(1);
+    a.play({ n: 6 });
+    await tick(1000);
+    expect(server.puts.length - before).toBe(1); // too soon after the last PUT
+    await tick(1500);
+    expect(server.puts.length - before).toBe(2);
+    expect(server.puts[server.puts.length - 1].value).toEqual({ n: 6 });
+    a.sync.stop();
+  });
+
+  it('never logs a token or a save', async () => {
+    const a = await linked({ secret: 'cat-name-zorro' });
+    server.offline = true;
+    a.play({ secret: 'again' });
+    await tick(20_000);
+    server.offline = false;
+    for (const t of server.tokens.keys()) server.revoked.add(t);
+    await a.sync.syncNow();
+    for (const s of spies) expect(s).not.toHaveBeenCalled();
+    a.sync.stop();
+  });
+
+  it('stays fully off without an apiBase', async () => {
+    const fetchSpy = vi.fn();
+    const timers = vi.spyOn(globalThis, 'setInterval');
+    const timeouts = vi.spyOn(globalThis, 'setTimeout');
+    const storage = memoryStorage();
+    storage.setItem(KEY, '{"n":1}');
+    const sync = createSaveSync({ game: GAME, keys: [KEY], owner: 'family', storage, fetch: fetchSpy as unknown as typeof fetch });
+    sync.saveNow(KEY);
+    await sync.syncNow();
+    await tick(120_000);
+    expect(sync.linked()).toBe(false);
+    expect(await sync.conflicts(KEY)).toEqual([]);
+    await expect(sync.link('X', 'Y')).rejects.toThrow();
+    expect(fetchSpy).not.toHaveBeenCalled();
+    expect(timers).not.toHaveBeenCalled();
+    expect(timeouts).not.toHaveBeenCalled();
+    expect(storage.getItem(KEY)).toBe('{"n":1}');
+    expect([...storage.data.keys()]).toEqual([KEY]);
+    sync.stop();
+  });
+
+  it('keeps working locally when the server is unreachable from the start', async () => {
+    server.offline = true;
+    const d = device(server, { n: 1 });
+    await expect(d.sync.link(server.newCode(), 'Tablet')).rejects.toThrow();
+    expect(d.sync.linked()).toBe(false);
+    d.play({ n: 2 });
+    expect(d.read()).toEqual({ n: 2 });
+    d.sync.stop();
+  });
+
+  it('reports a wrong code with its error code', async () => {
+    const d = device(server);
+    await expect(d.sync.link('NOPE', 'Tablet')).rejects.toMatchObject({ code: 'invalid_code' });
+    d.sync.stop();
+  });
+});
