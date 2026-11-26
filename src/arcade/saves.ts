@@ -174,21 +174,28 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
   const copies = new Map<string, { key: string; copy: SaveCopy & { raw?: string } }>();
   let ticks = 0;
   let leaving = false;
-  let quiet = false;
+  let quietKey: string | null = null;
   const prefixes = opts.keys.filter((k) => k.endsWith('*')).map((k) => k.slice(0, -1));
   const exact = opts.keys.filter((k) => !k.endsWith('*'));
 
+  /**
+   * Whether a key is one of the game's saves. The module's own link state never is.
+   * Under a prefix only the kit's `<player>:<key>` shape counts, so the kit's
+   * "who is playing" key (`<prefix>player`, no second `:`) stays on its device.
+   */
   function matches(key: string): boolean {
-    return exact.includes(key) || prefixes.some((p) => key.startsWith(p));
+    if (key === stateKey) return false;
+    if (exact.includes(key)) return true;
+    return prefixes.some((p) => key.startsWith(p) && key.indexOf(':', p.length) > p.length);
   }
 
   /** Every key to look at now: the exact keys, plus stored keys under a prefix. */
   function watched(): string[] {
-    const out = new Set(exact);
+    const out = new Set(exact.filter((k) => k !== stateKey));
     if (prefixes.length && storage.key && typeof storage.length === 'number') {
       for (let i = 0; i < storage.length; i++) {
         const k = storage.key(i);
-        if (k !== null && k !== stateKey && matches(k)) out.add(k);
+        if (k !== null && matches(k)) out.add(k);
       }
     }
     for (const k of link ? Object.keys(link.keys) : []) if (matches(k)) out.add(k);
@@ -347,7 +354,7 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
   }
 
   async function announce(key: string, note: ConflictNote): Promise<void> {
-    if (!opts.onConflict || quiet) return;
+    if (!opts.onConflict || key === quietKey) return;
     let list: SaveCopy[] = [];
     try {
       list = await listCopies(key);
@@ -552,7 +559,7 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     },
     linked: () => link !== null,
     saveNow(key) {
-      if (!link || !opts.keys.includes(key)) return;
+      if (!link || !matches(key)) return;
       detect(key);
       if (isDirty(key)) schedulePush(key);
       persist();
@@ -603,11 +610,11 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     }
     if (!hit || !link) return;
     // The current save goes up first, so replacing it never loses it.
-    quiet = true;
+    quietKey = hit.key;
     try {
       await keepFlow(id, hit.key, hit.copy);
     } finally {
-      quiet = false;
+      quietKey = null;
     }
   }
 
@@ -619,7 +626,7 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
       if (!link) return;
       if (isDirty(key)) {
         const err = new Error('the save in progress could not be sent yet') as Error & { code?: string };
-        err.code = 'offline';
+        err.code = keyState(key).bad === storage.getItem(key) ? 'refused' : 'offline';
         throw err;
       }
     }

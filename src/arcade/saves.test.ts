@@ -25,6 +25,10 @@ class FakeServer {
   revoked = new Set<string>();
   puts: { base: number; value: any; sent_at?: number; at: number }[] = [];
   gate: { match: string; wait: Promise<void> } | null = null;
+  rateKeys = new Set<string>(); // PUTs for these keys get a 429
+  refuse = 0; // answer this many next PUTs with 413
+  pageSize = 0; // when set, GET /saves answers this many slots at a time
+  foreign: { owner: string; key: string; value: object; revision: number }[] = []; // slots of another owner
 
   newCode(): string {
     const code = 'CODE' + ++this.n;
@@ -67,6 +71,13 @@ class FakeServer {
     if (method === 'PUT') this.keepalives.push((init as { keepalive?: boolean }).keepalive === true);
     const list = this.copies;
     if (method === 'PUT' && path.startsWith('/saves/')) {
+      if (this.refuse > 0) {
+        this.refuse -= 1;
+        return this.json(413, { error: { code: 'too_large', message: 'big' } });
+      }
+      if (this.rateKeys.has(decodeURIComponent(path.split('/')[3]))) {
+        return this.json(429, { error: { code: 'rate_limited', message: 'slow' } }, { 'retry-after': '7' });
+      }
       if (this.rate > 0) {
         this.rate -= 1;
         return this.json(429, { error: { code: 'rate_limited', message: 'slow' } }, { 'retry-after': String(this.retryAfter) });
@@ -102,10 +113,15 @@ class FakeServer {
     }
     if (method === 'GET' && path === '/saves') {
       const after = Number(u.searchParams.get('after'));
-      const slots = [...this.slots.entries()]
+      const all = [...this.slots.entries()]
         .filter(([, s]) => s.seq > after)
+        .sort((x, y) => x[1].seq - y[1].seq)
         .map(([key, s]) => ({ owner: 'family', game: GAME, key, value: s.value, revision: s.revision, seq: s.seq }));
-      return this.json(200, { slots, cursor: this.seq, more: false });
+      const foreign = this.foreign.map((f) => ({ ...f, game: GAME, seq: this.seq + 1 }));
+      const slots = this.pageSize ? all.slice(0, this.pageSize) : [...all, ...foreign];
+      const more = this.pageSize > 0 && all.length > this.pageSize;
+      const cursor = more ? slots[slots.length - 1].seq : this.seq;
+      return this.json(200, { slots: this.pageSize ? slots : slots, cursor, more });
     }
     if (method === 'GET' && path.startsWith('/saves/')) {
       const key = decodeURIComponent(path.split('/')[3]);
@@ -196,53 +212,53 @@ describe('save sync', () => {
   }
 
   it('uploads existing local saves on the first link', async () => {
-    const a = await linked({ cats: 3 });
+    const a = await linked({ stars: 3 });
     expect(a.sync.linked()).toBe(true);
-    expect(server.slots.get(KEY)?.value).toEqual({ cats: 3 });
+    expect(server.slots.get(KEY)?.value).toEqual({ stars: 3 });
     expect(server.puts[0].base).toBe(0);
     expect(server.puts[0].sent_at).toBe(Date.now());
     a.sync.stop();
   });
 
   it('a second device gets the first one\'s save', async () => {
-    const a = await linked({ cats: 3 });
+    const a = await linked({ stars: 3 });
     const b = await linked();
-    expect(b.read()).toEqual({ cats: 3 });
-    expect(b.remote).toEqual([{ cats: 3 }]);
+    expect(b.read()).toEqual({ stars: 3 });
+    expect(b.remote).toEqual([{ stars: 3 }]);
     a.sync.stop();
     b.sync.stop();
   });
 
   it('a wiped device that saved a fresh game before linking gets the stored game back', async () => {
     const a = await linked();
-    a.play({ cats: 3 });
+    a.play({ stars: 3 });
     await tick(5000);
-    const b = await linked({ cats: 0 });
-    expect(b.read()).toEqual({ cats: 3 });
-    expect(server.slots.get(KEY)?.value).toEqual({ cats: 3 });
+    const b = await linked({ stars: 0 });
+    expect(b.read()).toEqual({ stars: 3 });
+    expect(server.slots.get(KEY)?.value).toEqual({ stars: 3 });
     expect(b.conflicts.length).toBe(1);
     a.sync.stop();
     b.sync.stop();
   });
 
-  it('keepCopy sends the current save first and the server keeps what it replaces (P1)', async () => {
-    const a = await linked({ cats: 3 });
+  it('keepCopy brings back the other save and the server keeps the save it replaces', async () => {
+    const a = await linked({ stars: 3 });
     await tick(3000);
-    a.play({ cats: 3, played: 'after link' });
+    a.play({ stars: 3, played: 'after link' });
     await tick(60_000);
-    const t = await linked({ cats: 40 });
-    expect(t.conflicts.map((c) => c.value)).toEqual([{ cats: 40 }]);
-    expect(t.read()).toEqual({ cats: 3, played: 'after link' });
+    const t = await linked({ stars: 40 });
+    expect(t.conflicts.map((c) => c.value)).toEqual([{ stars: 40 }]);
+    expect(t.read()).toEqual({ stars: 3, played: 'after link' });
     await t.sync.keepCopy(t.conflicts[0].id);
     await tick(3000);
-    expect(server.slots.get(KEY)?.value).toEqual({ cats: 40 });
-    expect((server.copies.get(KEY) ?? []).map((c) => c.value)).toEqual([{ cats: 3, played: 'after link' }]);
+    expect(server.slots.get(KEY)?.value).toEqual({ stars: 40 });
+    expect((server.copies.get(KEY) ?? []).map((c) => c.value)).toEqual([{ stars: 3, played: 'after link' }]);
     expect(t.conflicts).toHaveLength(1); // the replaced save is not announced as a new prompt
     a.sync.stop();
     t.sync.stop();
   });
 
-  it('keepCopy over a save not sent yet keeps that save too (P4)', async () => {
+  it('keepCopy over a save not sent yet sends that save first, so the server keeps it as a copy', async () => {
     const a = await linked({ n: 1 });
     const b = await linked();
     await tick(3000);
@@ -283,7 +299,7 @@ describe('save sync', () => {
     b.sync.stop();
   });
 
-  it('a save made during a clean PUT still goes up (P11)', async () => {
+  it('a save made while a clean PUT is in flight still goes up', async () => {
     const a = await linked({ n: 1 });
     await tick(3000);
     let release!: () => void;
@@ -328,6 +344,210 @@ describe('save sync', () => {
     b.sync.stop();
   });
 
+  // ---- Kit games: keys under a prefix ----
+
+  const PREFIX_KEYS = ['arcade-kit:star-catch:*'];
+  const PLAYER = 'arcade-kit:star-catch:player';
+  const ANA = 'arcade-kit:star-catch:Ana:';
+  const BEN = 'arcade-kit:star-catch:Ben:';
+
+  function kitDevice(seed: Record<string, string>, game = GAME, keys = PREFIX_KEYS) {
+    const storage = memoryStorage();
+    for (const [k, v] of Object.entries(seed)) storage.setItem(k, v);
+    const remote: [string, unknown][] = [];
+    const conflicts: [string, SaveCopy][] = [];
+    const sync = createSaveSync({
+      apiBase: API, game, keys, owner: 'family', storage,
+      fetch: server.fetch as unknown as typeof fetch,
+      onRemoteChange: (k, v) => void remote.push([k, v]),
+      onConflict: (k, c) => void conflicts.push([k, c]),
+    });
+    return { storage, sync, remote, conflicts };
+  }
+
+  it('never syncs the kit\'s "who is playing" key: one device picking a player leaves the others alone', async () => {
+    const tablet = kitDevice({ [PLAYER]: 'Ana', [ANA + 'progress']: '{"level":2}' });
+    await tablet.sync.link(server.newCode(), 'Tablet');
+    const laptop = kitDevice({ [PLAYER]: 'Ben', [BEN + 'progress']: '{"level":1}' });
+    await laptop.sync.link(server.newCode(), 'Laptop');
+    expect(server.slots.has(PLAYER)).toBe(false);
+    expect(laptop.storage.getItem(PLAYER)).toBe('Ben');
+    expect(laptop.conflicts).toEqual([]);
+    // the tablet picks a player again and the laptop keeps its own
+    tablet.storage.setItem(PLAYER, 'Ana');
+    tablet.storage.setItem(ANA + 'progress', '{"level":3}');
+    await tick(12_000);
+    await laptop.sync.syncNow();
+    expect(server.slots.has(PLAYER)).toBe(false);
+    expect(laptop.storage.getItem(PLAYER)).toBe('Ben');
+    // each child's save arrives on the other device under that child's own key
+    expect(laptop.storage.getItem(ANA + 'progress')).toBe('{"level":3}');
+    expect(laptop.storage.getItem(BEN + 'progress')).toBe('{"level":1}');
+    tablet.sync.stop();
+    laptop.sync.stop();
+  });
+
+  it('syncs only keys shaped <prefix><player>:<key>', async () => {
+    const d = kitDevice({ [PLAYER]: 'Ana', 'arcade-kit:star-catch:': 'x', [ANA + 'best']: '4', 'arcade-kit:star-catch:lone': '1' });
+    await d.sync.link(server.newCode(), 'Tablet');
+    expect([...server.slots.keys()]).toEqual([ANA + 'best']);
+    d.sync.stop();
+  });
+
+  it('never syncs its own link state, even when the game id is "saves"', async () => {
+    const own = 'arcade-kit:saves:saves';
+    for (const keys of [['arcade-kit:saves:*'], [own]]) {
+      server = new FakeServer();
+      const d = kitDevice({ 'arcade-kit:saves:Ana:best': '2' }, 'saves', keys);
+      await d.sync.link(server.newCode(), 'Tablet');
+      d.storage.setItem(own, d.storage.getItem(own) ?? '');
+      await tick(40_000);
+      expect([...server.slots.keys()].filter((k) => k === own)).toEqual([]);
+      expect(server.puts.some((p) => JSON.stringify(p.value).includes('dt_secret'))).toBe(false);
+      d.sync.stop();
+    }
+  });
+
+  it('saveNow sends a key under a prefix within seconds, not at the next tick', async () => {
+    const d = kitDevice({ [ANA + 'best']: '1' });
+    await d.sync.link(server.newCode(), 'Tablet');
+    await tick(3000);
+    d.storage.setItem(ANA + 'best', '9');
+    d.sync.saveNow(ANA + 'best');
+    await tick(2100);
+    expect(server.slots.get(ANA + 'best')?.value).toEqual({ _arcadeRaw: '9' });
+    d.sync.stop();
+  });
+
+  it('returns look-alike values byte for byte', async () => {
+    const values = [
+      '{"_arcadeRaw":"12"}',
+      '{"_arcadeRaw":"12","stars":3}',
+      '{"_arcadeRaw":12}',
+      '"{\\"_arcadeRaw\\":\\"1\\"}"',
+      '[{"_arcadeRaw":"1"}]',
+      '{"a":{"_arcadeRaw":"1"}}',
+      'null', 'true', '""', 'not json', '0', '"Ana"',
+    ];
+    const seed: Record<string, string> = {};
+    values.forEach((v, i) => (seed[ANA + 'k' + i] = v));
+    const a = kitDevice(seed);
+    await a.sync.link(server.newCode(), 'A');
+    const b = kitDevice({});
+    await b.sync.link(server.newCode(), 'B');
+    values.forEach((v, i) => expect(b.storage.getItem(ANA + 'k' + i)).toBe(v));
+    const puts = server.puts.length;
+    await tick(40_000);
+    expect(server.puts.length).toBe(puts); // B did not echo anything back
+    a.sync.stop();
+    b.sync.stop();
+  });
+
+  it('a refused value is not sent again until the game changes it', async () => {
+    const a = await linked({ stars: 1 });
+    await tick(3000);
+    server.refuse = 1;
+    a.play({ stars: 2 });
+    await tick(2100);
+    const sent = server.puts.length;
+    await tick(120_000);
+    expect(server.puts.length).toBe(sent);
+    expect(server.slots.get(KEY)?.value).toEqual({ stars: 1 });
+    a.play({ stars: 3 });
+    await tick(3000);
+    expect(server.slots.get(KEY)?.value).toEqual({ stars: 3 });
+    a.sync.stop();
+  });
+
+  it('keepCopy tells why it cannot restore: a refused save says "refused"', async () => {
+    const a = await linked({ stars: 1 });
+    const b = await linked();
+    await tick(3000);
+    server.offline = true;
+    b.play({ who: 'B' });
+    await tick(1000);
+    a.play({ who: 'A' });
+    server.offline = false;
+    await a.sync.syncNow();
+    await b.sync.syncNow();
+    const id = b.conflicts[0].id;
+    server.refuse = 1;
+    b.play({ note: 'too big' });
+    await expect(b.sync.keepCopy(id)).rejects.toMatchObject({ code: 'refused' });
+    a.sync.stop();
+    b.sync.stop();
+  });
+
+  it('keepCopy leaves the copy in the list until the restored save is on the server', async () => {
+    const a = await linked({ stars: 1 });
+    const b = await linked();
+    await tick(3000);
+    server.offline = true;
+    b.play({ who: 'B' });
+    await tick(1000);
+    a.play({ who: 'A' });
+    server.offline = false;
+    await a.sync.syncNow();
+    await b.sync.syncNow();
+    const id = b.conflicts[0].id;
+    server.rate = 1; // the restored save is turned away once
+    await b.sync.keepCopy(id);
+    expect(b.read()).toEqual({ who: 'B' });
+    expect((await b.sync.conflicts(KEY)).map((c) => c.id)).toContain(id);
+    await tick(70_000);
+    expect(server.slots.get(KEY)?.value).toEqual({ who: 'B' });
+    a.sync.stop();
+    b.sync.stop();
+  });
+
+  it('keepCopy silences only the key it restores: another key that loses a clash still prompts', async () => {
+    const a = kitDevice({ [ANA + 'progress']: '{"level":1}', [ANA + 'best']: '1' });
+    await a.sync.link(server.newCode(), 'A');
+    const b = kitDevice({});
+    await b.sync.link(server.newCode(), 'B');
+    await tick(3000);
+    server.offline = true;
+    b.storage.setItem(ANA + 'progress', '{"level":2}');
+    b.storage.setItem(ANA + 'best', '5'); // older than A's, and it stays unsent below
+    await tick(100_000);
+    a.storage.setItem(ANA + 'progress', '{"level":7}');
+    a.storage.setItem(ANA + 'best', '9');
+    await tick(12_000);
+    server.offline = false;
+    await a.sync.syncNow();
+    server.rateKeys.add(ANA + 'best'); // B's "best" cannot go up yet
+    await b.sync.syncNow();
+    const progress = b.conflicts.find(([k]) => k === ANA + 'progress')!;
+    expect(b.conflicts.filter(([k]) => k === ANA + 'best')).toHaveLength(0);
+    server.rateKeys.clear();
+    await tick(7000); // the 7 s wait is over, the retry timer is 50 ms away
+    await b.sync.keepCopy(progress[1].id);
+    expect(b.storage.getItem(ANA + 'best')).toBe('9'); // the older save lost
+    expect(b.conflicts.filter(([k]) => k === ANA + 'best')).toHaveLength(1);
+    a.sync.stop();
+    b.sync.stop();
+  });
+
+  it('ignores slots that belong to another owner', async () => {
+    server.foreign = [{ owner: 'someone-else', key: KEY, value: { stars: 99 }, revision: 5 }];
+    const a = await linked({ stars: 1 });
+    await tick(40_000);
+    expect(a.read()).toEqual({ stars: 1 });
+    expect(a.remote).toEqual([]);
+    a.sync.stop();
+  });
+
+  it('follows every page of the pull', async () => {
+    const a = kitDevice({ [ANA + 'a']: '1', [ANA + 'b']: '2', [ANA + 'c']: '3' });
+    await a.sync.link(server.newCode(), 'A');
+    server.pageSize = 1;
+    const b = kitDevice({});
+    await b.sync.link(server.newCode(), 'B');
+    for (const k of ['a', 'b', 'c']) expect(b.storage.getItem(ANA + k)).not.toBeNull();
+    a.sync.stop();
+    b.sync.stop();
+  });
+
   it('caps a huge retry-after', async () => {
     const a = await linked({ n: 1 });
     server.rate = 1;
@@ -355,20 +575,20 @@ describe('save sync', () => {
   });
 
   it('an offline edit syncs later', async () => {
-    const a = await linked({ cats: 1 });
+    const a = await linked({ stars: 1 });
     server.offline = true;
-    a.play({ cats: 2 });
+    a.play({ stars: 2 });
     await tick(5000);
-    expect(server.slots.get(KEY)?.value).toEqual({ cats: 1 });
+    expect(server.slots.get(KEY)?.value).toEqual({ stars: 1 });
     server.offline = false;
     await tick(70_000);
-    expect(server.slots.get(KEY)?.value).toEqual({ cats: 2 });
+    expect(server.slots.get(KEY)?.value).toEqual({ stars: 2 });
     a.sync.stop();
   });
 
   describe('two devices that both played offline', () => {
     async function pair() {
-      const a = await linked({ cats: 1 });
+      const a = await linked({ stars: 1 });
       const b = await linked();
       await tick(3000);
       server.offline = true;
