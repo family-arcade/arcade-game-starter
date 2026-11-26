@@ -460,6 +460,17 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
       };
       fails = 0;
       backoffUntil = 0;
+      // A save that exists before linking is older than anything the family
+      // already stored: the stored game wins and this one is kept as a copy,
+      // so a wiped device never overwrites progress with an empty game.
+      for (const key of opts.keys) {
+        const cur = storage.getItem(key);
+        if (parseObject(cur) === null) continue;
+        const st = keyState(key);
+        st.seen = cur;
+        st.at = 0;
+        st.dirty = true;
+      }
       persist();
       await run(true, true);
     },

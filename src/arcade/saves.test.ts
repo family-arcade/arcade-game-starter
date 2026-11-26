@@ -206,6 +206,18 @@ describe('save sync', () => {
     b.sync.stop();
   });
 
+  it('a wiped device that saved a fresh game before linking gets the stored game back', async () => {
+    const a = await linked();
+    a.play({ cats: 3 });
+    await tick(5000);
+    const b = await linked({ cats: 0 });
+    expect(b.read()).toEqual({ cats: 3 });
+    expect(server.slots.get(KEY)?.value).toEqual({ cats: 3 });
+    expect(b.conflicts.length).toBe(1);
+    a.sync.stop();
+    b.sync.stop();
+  });
+
   it('an offline edit syncs later', async () => {
     const a = await linked({ cats: 1 });
     server.offline = true;
