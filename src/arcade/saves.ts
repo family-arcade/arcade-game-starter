@@ -53,14 +53,36 @@ export interface SaveSyncOptions {
   onRemoteDelete?(key: string): void;
   /** A save lost a clash and the server kept it as a copy the game can offer. */
   onConflict?(key: string, copy: SaveCopy): void;
+  /**
+   * The accounts server refused this device's saves with 403 "scope": its token is made for another
+   * game than `game`, so nothing of this game syncs. Called once per refused game id; show the player a
+   * message (link again with a code made for this game).
+   */
+  onScopeRefused?(game: string): void;
+}
+
+/** A child of the family, as the accounts server shares it with a game. */
+export interface SaveChild {
+  id: string;
+  nickname: string;
+  color: string;
 }
 
 export interface SaveSync {
-  /** Links this device with the 8-character code from a parent. Rejects with `.code` set on a bad code. */
-  link(code: string, deviceName: string): Promise<void>;
+  /** Links this device with the 8-character code from a parent. Rejects with `.code` set on a bad code.
+   * Pass `{ game }` (the game's id) to accept only a code made for that game: a code for the whole family or
+   * another game rejects with `.code` "game_mismatch" and stays unused. A game on its own site should always pass it. */
+  link(code: string, deviceName: string, options?: { game?: string }): Promise<void>;
   /** Removes this device from the family and clears the link. Local saves stay. */
   unlink(): Promise<void>;
   linked(): boolean;
+  /**
+   * The family's children (id, nickname, color), for a game that lets a child pick who is playing.
+   * Use `id` as the save's owner. Rejects with `.code` "scope" when the accounts server refuses this
+   * device (it is not allowed to read it), "offline" when the server cannot be reached and
+   * "not_linked" before `link`.
+   */
+  children(): Promise<SaveChild[]>;
   /**
    * Deletes a save: removes it from storage now and from the family's other devices at the next sync.
    * Offline, the delete waits and goes up later. A newer game saved elsewhere is never lost: it stays,
@@ -295,6 +317,8 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     return keyState(key).dirty;
   }
 
+  let scopeTold = false;
+
   async function api(method: string, path: string, body?: unknown, auth = true): Promise<Reply> {
     const headers: Record<string, string> = { accept: 'application/json' };
     if (body !== undefined) headers['content-type'] = 'application/json';
@@ -321,6 +345,10 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     if (res.status === 401 && auth && (code === 'token_revoked' || code === 'invalid_token')) {
       clearLink();
       throw new LinkLost('link lost');
+    }
+    if (res.status === 403 && code === 'scope' && !scopeTold) {
+      scopeTold = true;
+      opts.onScopeRefused?.(opts.game);
     }
     if (res.status === 429) {
       rateUntil = now() + (reply.retryAfter ?? 5) * 1000;
@@ -654,8 +682,24 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
   if (link) void run(false, true);
 
   return {
-    async link(code, deviceName) {
-      const res = await api('POST', '/devices/link', { code, device_name: deviceName }, false);
+    async children() {
+      if (!link) throw Object.assign(new Error('not linked'), { code: 'not_linked' });
+      let res: Reply;
+      try {
+        res = await api('GET', '/children');
+      } catch (e) {
+        if (e instanceof LinkLost) throw Object.assign(new Error('link lost'), { code: 'not_linked' });
+        throw Object.assign(new Error('offline'), { code: 'offline' });
+      }
+      if (res.status !== 200 || !Array.isArray(res.body?.children)) {
+        const err = new Error(res.body?.error?.message ?? 'children failed') as Error & { code?: string };
+        err.code = res.body?.error?.code ?? 'failed';
+        throw err;
+      }
+      return res.body.children as SaveChild[];
+    },
+    async link(code, deviceName, options) {
+      const res = await api('POST', '/devices/link', { code, device_name: deviceName, ...(options?.game ? { game: options.game } : {}) }, false);
       if (res.status !== 201) {
         const err = new Error(res.body?.error?.message ?? 'link failed') as Error & { code?: string };
         err.code = res.body?.error?.code;
@@ -807,11 +851,14 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
 /** What a game gets when it passes no `apiBase`: every call does nothing, nothing is scheduled. */
 function inertSync(opts: SaveSyncOptions): SaveSync {
   return {
-    async link() {
+    async link(): Promise<void> {
       throw new Error('save sync is off: no apiBase');
     },
     async unlink() {},
     linked: () => false,
+    async children() {
+      throw Object.assign(new Error('save sync is off: no apiBase'), { code: 'not_linked' });
+    },
     saveNow() {},
     async syncNow() {},
     async conflicts() {
