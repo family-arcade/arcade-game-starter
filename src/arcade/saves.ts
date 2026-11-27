@@ -208,6 +208,8 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   const pushTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const lastPut = new Map<string, number>();
+  /** Keys whose PUT is on the wire now. */
+  const putting = new Set<string>();
   const copies = new Map<string, { key: string; copy: SaveCopy & { raw?: string } }>();
   let ticks = 0;
   let leaving = false;
@@ -350,13 +352,19 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     if (!st.dirty || st.bad === storage.getItem(key)) return;
     const cur = storage.getItem(key)!;
     const value = toWire(cur);
-    const res = await api('PUT', slotPath(key, false), {
-      owner: st.owner,
-      base_revision: st.rev,
-      client_at: st.at,
-      sent_at: now(),
-      value,
-    });
+    putting.add(key);
+    let res: Reply;
+    try {
+      res = await api('PUT', slotPath(key, false), {
+        owner: st.owner,
+        base_revision: st.rev,
+        client_at: st.at,
+        sent_at: now(),
+        value,
+      });
+    } finally {
+      putting.delete(key);
+    }
     lastPut.set(key, now());
     if (res.status !== 200) {
       // The server refused this value; wait for the game to change it.
@@ -504,9 +512,8 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
           // Deleted elsewhere. A save not sent yet goes up first (it wins or becomes a copy).
           if (isDirty(s.key)) continue;
           const wasThere = storage.getItem(s.key) !== null;
-          const mine = st.del === true;
           dropLocal(s.key, st, s.revision);
-          if (wasThere || !mine) opts.onRemoteDelete?.(s.key);
+          if (wasThere) opts.onRemoteDelete?.(s.key);
           continue;
         }
         if (isDirty(s.key) || st.del) continue;
@@ -680,6 +687,7 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     async unlink() {
       if (link) {
         try {
+          await run(true, false); // send deletes still waiting
           await api('DELETE', '/devices/me');
         } catch {
           /* the link is cleared either way */
@@ -708,7 +716,7 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
       st.bad = null;
       st.at = now();
       // Only a save the server may hold needs a delete; a never-synced key has nothing to remove.
-      st.del = st.rev > 0 || st.sent !== null;
+      st.del = st.rev > 0 || st.sent !== null || putting.has(key);
       st.sent = null;
       persist();
       if (st.del) await run(true, false);
