@@ -7,7 +7,7 @@ const API = 'https://accounts.test';
 
 // ---- A fake server that follows the contract's "Save slots" section ----
 
-interface Slot { value: object; revision: number; at: number; device: string; seq: number }
+interface Slot { value: object | null; revision: number; at: number; device: string; seq: number; deleted?: boolean }
 interface Copy { id: string; value: object; at: number; device: string }
 
 class FakeServer {
@@ -23,6 +23,8 @@ class FakeServer {
   keepalives: boolean[] = [];
   rate = 0; // answer this many next PUTs with 429
   revoked = new Set<string>();
+  deleteStatus = 0; // answer every DELETE of a slot with this status
+  deletes: { base: number; at: number }[] = [];
   puts: { base: number; value: any; sent_at?: number; at: number }[] = [];
   gate: { match: string; wait: Promise<void> } | null = null;
   rateKeys = new Set<string>(); // PUTs for these keys get a 429
@@ -68,7 +70,7 @@ class FakeServer {
       this.revoked.add(token);
       return this.json(204, null);
     }
-    if (method === 'PUT') this.keepalives.push((init as { keepalive?: boolean }).keepalive === true);
+    if (method === 'PUT' || (method === 'DELETE' && path.startsWith('/saves/') && !path.startsWith('/saves/conflicts/'))) this.keepalives.push((init as { keepalive?: boolean }).keepalive === true);
     const list = this.copies;
     if (method === 'PUT' && path.startsWith('/saves/')) {
       if (this.refuse > 0) {
@@ -95,28 +97,53 @@ class FakeServer {
         return c;
       };
       const out = (s: Slot, conflict?: { id: string; kept: string }) =>
-        this.json(200, { slot: { owner: body.owner, game: GAME, key, value: s.value, revision: s.revision, client_at: s.at, seq: s.seq }, ...(conflict ? { conflict: { ...conflict, client_at: 0, device_name: null } } : {}) });
+        this.json(200, { slot: { owner: body.owner, game: GAME, key, value: s.value, revision: s.revision, client_at: s.at, seq: s.seq, deleted: s.deleted === true }, ...(conflict ? { conflict: { ...conflict, client_at: 0, device_name: null } } : {}) });
       const write = (rev: number) => {
         const s: Slot = { value: body.value, revision: rev, at, device, seq: ++this.seq };
         this.slots.set(key, s);
         return s;
       };
-      if (!slot) return out(write(1));
+      // Revisions start at the slot's seq, like the real server: never assume 1.
+      if (!slot) return out(write(this.seq + 1));
       if (slot.revision === body.base_revision) return out(write(slot.revision + 1));
       if (slot.device === device && JSON.stringify(slot.value) === JSON.stringify(body.value)) return out(slot);
       if (at >= slot.at) {
-        const c = keep({ id: 'c' + ++this.n, value: slot.value, at: slot.at, device: slot.device });
+        const c = slot.deleted ? null : keep({ id: 'c' + ++this.n, value: slot.value!, at: slot.at, device: slot.device });
         return out(write(slot.revision + 1), c ? { id: c.id, kept: 'yours' } : undefined);
       }
       const c = keep({ id: 'c' + ++this.n, value: body.value, at, device });
       return out(slot, c ? { id: c.id, kept: 'theirs' } : undefined);
+    }
+    if (method === 'DELETE' && path.startsWith('/saves/') && !path.startsWith('/saves/conflicts/')) {
+      const key = decodeURIComponent(path.split('/')[3]);
+      if (this.rateKeys.has(key)) return this.json(429, { error: { code: 'rate_limited', message: 'slow' } }, { 'retry-after': '7' });
+      const now = Date.now();
+      const at = Math.max(0, Math.min(body.client_at + (body.sent_at === undefined ? 0 : now - body.sent_at), now + 300_000));
+      this.deletes.push({ base: body.base_revision, at });
+      if (this.deleteStatus) return this.json(this.deleteStatus, { error: { code: 'refused', message: 'no' } });
+      const slot = this.slots.get(key);
+      if (!slot) return this.json(404, { error: { code: 'not_found', message: 'no' } });
+      const view = (s: Slot) => ({ owner: body.owner, game: GAME, key, value: s.value, revision: s.revision, client_at: s.at, seq: s.seq, deleted: s.deleted === true });
+      if (slot.deleted) return slot.device === device ? this.json(200, { slot: view(slot) }) : this.json(404, { error: { code: 'not_found', message: 'no' } });
+      let conflict: object | undefined;
+      if (slot.revision !== body.base_revision) {
+        if (at < slot.at) return this.json(200, { slot: view(slot), kept: 'theirs' });
+        const id = 'c' + ++this.n;
+        const cs = this.copies.get(key) ?? [];
+        cs.push({ id, value: slot.value!, at: slot.at, device: slot.device });
+        this.copies.set(key, cs);
+        conflict = { id, kept: 'yours', client_at: slot.at, device_name: null };
+      }
+      const t: Slot = { value: null, revision: slot.revision + 1, at, device, seq: ++this.seq, deleted: true };
+      this.slots.set(key, t);
+      return this.json(200, { slot: view(t), ...(conflict ? { conflict } : {}) });
     }
     if (method === 'GET' && path === '/saves') {
       const after = Number(u.searchParams.get('after'));
       const all = [...this.slots.entries()]
         .filter(([, s]) => s.seq > after)
         .sort((x, y) => x[1].seq - y[1].seq)
-        .map(([key, s]) => ({ owner: 'family', game: GAME, key, value: s.value, revision: s.revision, seq: s.seq }));
+        .map(([key, s]) => ({ owner: 'family', game: GAME, key, value: s.value, revision: s.revision, seq: s.seq, deleted: s.deleted === true }));
       const foreign = this.foreign.map((f) => ({ ...f, game: GAME, seq: this.seq + 1 }));
       const slots = this.pageSize ? all.slice(0, this.pageSize) : [...all, ...foreign];
       const more = this.pageSize > 0 && all.length > this.pageSize;
@@ -128,7 +155,7 @@ class FakeServer {
       const s = this.slots.get(key);
       if (!s) return this.json(404, { error: { code: 'not_found', message: 'no' } });
       const conflicts = (this.copies.get(key) ?? []).map((c) => ({ id: c.id, value: c.value, client_at: c.at, device_name: this.names.get(c.device) ?? null }));
-      return this.json(200, { slot: { key, revision: s.revision }, conflicts });
+      return this.json(200, { slot: { key, revision: s.revision, deleted: s.deleted === true }, conflicts, ...(s.deleted ? { deleted: true } : {}) });
     }
     if (method === 'DELETE' && path.startsWith('/saves/conflicts/')) {
       const id = path.split('/')[3];
@@ -158,6 +185,9 @@ interface Device {
   storage: ReturnType<typeof memoryStorage>;
   remote: unknown[];
   conflicts: SaveCopy[];
+  deleted: string[];
+  /** true: this device cannot reach the server (the others can). */
+  off: boolean;
   play(value: object): void;
   read(): any;
 }
@@ -169,13 +199,16 @@ function device(server: FakeServer, seed?: object): Device {
     storage,
     remote: [],
     conflicts: [],
+    deleted: [],
+    off: false,
     sync: createSaveSync({
       apiBase: API,
       game: GAME,
       keys: [KEY],
       owner: 'family',
       storage,
-      fetch: server.fetch as unknown as typeof fetch,
+      fetch: ((u: string, i: RequestInit) => (d.off ? Promise.reject(new TypeError('offline')) : server.fetch(u, i))) as unknown as typeof fetch,
+      onRemoteDelete: (k) => void d.deleted.push(k),
       onRemoteChange: (_k, v) => void d.remote.push(v),
       onConflict: (_k, c) => void d.conflicts.push(c),
     }),
@@ -836,5 +869,368 @@ describe('save sync', () => {
     const d = device(server);
     await expect(d.sync.link('NOPE', 'Tablet')).rejects.toMatchObject({ code: 'invalid_code' });
     d.sync.stop();
+  });
+
+  describe('deleting saves', () => {
+    const stored = (d: Device) => d.storage.getItem(KEY);
+    const noNull = (d: Device) => expect([...d.storage.data.values()].some((v) => v === 'null')).toBe(false);
+
+    it('forget removes the save here and on the other device at its next pull', async () => {
+      const a = await linked({ n: 1 });
+      const b = await linked();
+      expect(b.read()).toEqual({ n: 1 });
+      await a.sync.forget(KEY);
+      expect(stored(a)).toBeNull();
+      expect(server.slots.get(KEY)?.deleted).toBe(true);
+      await b.sync.syncNow();
+      expect(stored(b)).toBeNull();
+      expect(b.deleted).toEqual([KEY]);
+      expect(a.deleted).toEqual([]);
+      noNull(b);
+      a.sync.stop();
+      b.sync.stop();
+    });
+
+    it('a delete made on the server (a parent) is applied at the next pull', async () => {
+      const a = await linked({ n: 1 });
+      const s = server.slots.get(KEY)!;
+      server.slots.set(KEY, { ...s, value: null, deleted: true, revision: s.revision + 1, seq: ++server.seq });
+      await a.sync.syncNow();
+      expect(stored(a)).toBeNull();
+      expect(a.deleted).toEqual([KEY]);
+      a.sync.stop();
+    });
+
+    it('a save made after a delete revives the slot cleanly on the tombstone revision', async () => {
+      const a = await linked({ n: 1 });
+      const b = await linked();
+      await a.sync.forget(KEY);
+      await b.sync.syncNow();
+      const tomb = server.slots.get(KEY)!.revision;
+      server.puts.length = 0;
+      b.play({ n: 9 });
+      await tick(3000);
+      expect(server.puts[0].base).toBe(tomb);
+      expect(server.slots.get(KEY)).toMatchObject({ value: { n: 9 } });
+      expect(server.slots.get(KEY)?.deleted).toBeUndefined();
+      expect(server.copies.get(KEY) ?? []).toEqual([]);
+      a.sync.stop();
+      b.sync.stop();
+    });
+
+    it('a delete never destroys a newer game on another device: it loses and the game comes back', async () => {
+      const a = await linked({ n: 1 });
+      const b = await linked();
+      a.off = true;
+      await a.sync.forget(KEY); // queued, stamped now
+      await tick(5000);
+      b.play({ n: 2 }); // newer than the delete
+      await tick(3000);
+      expect(server.slots.get(KEY)?.value).toEqual({ n: 2 });
+      a.off = false;
+      await tick(70_000);
+      expect(server.slots.get(KEY)).toMatchObject({ value: { n: 2 } });
+      expect(server.slots.get(KEY)?.deleted).toBeUndefined();
+      expect(a.read()).toEqual({ n: 2 });
+      expect(a.remote).toContainEqual({ n: 2 });
+      a.sync.stop();
+      b.sync.stop();
+    });
+
+    it('a delete that wins over an older game on another device keeps that game as a copy', async () => {
+      const a = await linked({ n: 1 });
+      const b = await linked();
+      b.off = true;
+      b.play({ n: 2 }); // not sent
+      await tick(5000);
+      server.slots.set(KEY, { ...server.slots.get(KEY)!, value: { n: 2 }, revision: server.slots.get(KEY)!.revision + 1, at: Date.now() - 1000, seq: ++server.seq });
+      await a.sync.forget(KEY); // base is stale, the delete is newer
+      expect(a.conflicts).toHaveLength(1);
+      expect(a.conflicts[0].value).toEqual({ n: 2 });
+      expect(server.slots.get(KEY)?.deleted).toBe(true);
+      a.sync.stop();
+      b.sync.stop();
+    });
+
+    it('a pulled delete never loses a game not sent yet: a newer unsent game revives the slot', async () => {
+      const a = await linked({ n: 1 });
+      const b = await linked();
+      b.off = true;
+      await tick(1000);
+      await a.sync.forget(KEY);
+      await tick(1000);
+      b.play({ n: 5 }); // after the delete
+      b.off = false;
+      await b.sync.syncNow();
+      expect(b.read()).toEqual({ n: 5 });
+      expect(b.deleted).toEqual([]);
+      expect(server.slots.get(KEY)).toMatchObject({ value: { n: 5 } });
+      expect(server.slots.get(KEY)?.deleted).toBeUndefined();
+      a.sync.stop();
+      b.sync.stop();
+    });
+
+    it('an older unsent game loses to the delete: the key goes and the game is offered as a copy', async () => {
+      const a = await linked({ n: 1 });
+      const b = await linked();
+      b.off = true;
+      b.play({ n: 5 }); // unsent, older than the delete
+      await tick(5000);
+      await a.sync.forget(KEY);
+      b.off = false;
+      await b.sync.syncNow();
+      expect(stored(b)).toBeNull();
+      expect(b.deleted).toEqual([KEY]);
+      expect(b.conflicts).toHaveLength(1);
+      expect(b.conflicts[0].value).toEqual({ n: 5 });
+      noNull(b);
+      a.sync.stop();
+      b.sync.stop();
+    });
+
+    it('offline, forget is queued across a restart and sent later', async () => {
+      const a = await linked({ n: 1 });
+      a.off = true;
+      await a.sync.forget(KEY);
+      expect(stored(a)).toBeNull();
+      expect(server.slots.get(KEY)?.deleted).toBeUndefined();
+      a.sync.stop();
+      // the page reloads: a new sync over the same storage and link
+      const again = device(server);
+      for (const [k, v] of a.storage.data) again.storage.setItem(k, v);
+      again.sync.stop();
+      const reborn = createSaveSync({
+        apiBase: API, game: GAME, keys: [KEY], owner: 'family', storage: again.storage,
+        fetch: server.fetch as unknown as typeof fetch,
+      });
+      await tick(70_000);
+      expect(server.slots.get(KEY)?.deleted).toBe(true);
+      expect(server.deletes).toHaveLength(1);
+      reborn.stop();
+    });
+
+    it('a 404 means already gone and is not retried', async () => {
+      const a = await linked({ n: 1 });
+      server.slots.delete(KEY);
+      await a.sync.forget(KEY);
+      await tick(120_000);
+      expect(server.deletes).toHaveLength(1);
+      expect(stored(a)).toBeNull();
+      a.play({ n: 3 });
+      await tick(3000);
+      expect(server.slots.get(KEY)).toMatchObject({ value: { n: 3 } });
+      a.sync.stop();
+    });
+
+    it('a 429 on a delete waits and retries', async () => {
+      const a = await linked({ n: 1 });
+      server.rateKeys.add(KEY);
+      await a.sync.forget(KEY);
+      expect(server.slots.get(KEY)?.deleted).toBeUndefined();
+      server.rateKeys.delete(KEY);
+      await tick(70_000);
+      expect(server.slots.get(KEY)?.deleted).toBe(true);
+      a.sync.stop();
+    });
+
+    it('sends the delete with keepalive when the page closes', async () => {
+      const a = await linked({ n: 1 });
+      a.off = true;
+      await a.sync.forget(KEY);
+      a.off = false;
+      server.keepalives.length = 0;
+      window.dispatchEvent(new Event('pagehide'));
+      await tick(10);
+      expect(server.keepalives).toEqual([true]);
+      expect(server.slots.get(KEY)?.deleted).toBe(true);
+      a.sync.stop();
+    });
+
+    it('never uploads "null": not after a delete, a relink or the 30-day sweep', async () => {
+      const a = await linked({ n: 1 });
+      const b = await linked();
+      await a.sync.forget(KEY);
+      await b.sync.syncNow();
+      noNull(b);
+      const c = await linked(); // links while only the tombstone exists
+      expect(stored(c)).toBeNull();
+      server.slots.delete(KEY); // the sweep
+      server.puts.length = 0;
+      await b.sync.syncNow();
+      await c.sync.syncNow();
+      await b.sync.unlink();
+      await b.sync.link(server.newCode(), 'Tablet');
+      await tick(70_000);
+      expect(server.puts).toEqual([]);
+      expect(server.slots.has(KEY)).toBe(false);
+      noNull(b);
+      noNull(c);
+      for (const d of [a, b, c]) d.sync.stop();
+    });
+
+    it('forget with sync off still removes the local save', async () => {
+      const storage = memoryStorage();
+      storage.setItem(KEY, '{"n":1}');
+      const sync = createSaveSync({ game: GAME, keys: [KEY], owner: 'family', storage });
+      await sync.forget(KEY);
+      expect(storage.getItem(KEY)).toBeNull();
+    });
+  });
+
+  describe('deleting saves while requests are in flight', () => {
+    it('a save made while a pull is in flight survives a pulled delete', async () => {
+      const a = await linked({ n: 1 });
+      const b = await linked();
+      await tick(3000);
+      await a.sync.forget(KEY);
+      let release!: () => void;
+      server.gate = { match: 'GET /saves', wait: new Promise<void>((r) => (release = r)) };
+      const p = b.sync.syncNow();
+      await tick(10);
+      b.storage.setItem(KEY, JSON.stringify({ n: 3 })); // the game saves while the pull is on the wire
+      release();
+      await p;
+      await tick(15_000);
+      expect(b.read()).toEqual({ n: 3 });
+      expect(server.slots.get(KEY)).toMatchObject({ value: { n: 3 } });
+      a.sync.stop();
+      b.sync.stop();
+    });
+
+    it('a pull while a delete is waiting never turns it into a clean delete of a newer game', async () => {
+      const a = await linked({ n: 1 });
+      const b = await linked();
+      await tick(3000);
+      let release!: () => void;
+      server.gate = { match: 'GET /saves', wait: new Promise<void>((r) => (release = r)) };
+      const p = a.sync.syncNow();
+      await tick(10);
+      const f = a.sync.forget(KEY); // forgotten while a's pull is on the wire
+      await tick(1000);
+      b.play({ n: 2 }); // newer than the delete, lands before a's pull answers
+      await tick(10);
+      expect(server.slots.get(KEY)?.value).toEqual({ n: 2 });
+      release();
+      await p;
+      await f;
+      await tick(15_000);
+      expect(server.slots.get(KEY)?.deleted).toBeUndefined();
+      expect(server.slots.get(KEY)?.value).toEqual({ n: 2 });
+      expect(a.read()).toEqual({ n: 2 });
+      a.sync.stop();
+      b.sync.stop();
+    });
+
+    it('a save made while a PUT is in flight survives a tombstone reply', async () => {
+      const a = await linked({ n: 1 });
+      const b = await linked();
+      await tick(3000);
+      b.off = true;
+      b.play({ n: 2 }); // offline: stamped now, sent later
+      await tick(2000);
+      await a.sync.forget(KEY); // newer than n:2, so a clean delete
+      expect(server.slots.get(KEY)?.deleted).toBe(true);
+      b.off = false;
+      let release!: () => void;
+      server.gate = { match: 'PUT /saves', wait: new Promise<void>((r) => (release = r)) };
+      const p = b.sync.syncNow();
+      await tick(10); // n:2 waits on the wire
+      b.play({ n: 3 }); // saved while n:2 is on the wire
+      release();
+      await p;
+      await tick(15_000);
+      expect(b.read()).toEqual({ n: 3 });
+      expect(server.slots.get(KEY)).toMatchObject({ value: { n: 3 } });
+      a.sync.stop();
+      b.sync.stop();
+    });
+
+    it('a save made after an offline forget survives a delete that loses', async () => {
+      const a = await linked({ n: 1 });
+      const b = await linked();
+      await tick(3000);
+      a.off = true;
+      await a.sync.forget(KEY);
+      await tick(1000);
+      a.play({ n: 9 }); // a new game in the same key, still offline
+      await tick(1000);
+      b.play({ n: 2 }); // newer than both
+      await tick(10);
+      a.off = false;
+      await a.sync.syncNow();
+      await tick(15_000);
+      const kept = [a.read(), server.slots.get(KEY)?.value, ...a.conflicts.map((c) => c.value), ...(server.copies.get(KEY) ?? []).map((c) => c.value)];
+      expect(kept).toContainEqual({ n: 9 });
+      expect(server.slots.get(KEY)?.value).toEqual({ n: 2 });
+      a.sync.stop();
+      b.sync.stop();
+    });
+
+    it('a forget that meets a delete from elsewhere (404) stays quiet at the next pull', async () => {
+      const a = await linked({ n: 1 });
+      await tick(3000);
+      a.off = true;
+      await a.sync.forget(KEY);
+      const s = server.slots.get(KEY)!;
+      server.slots.set(KEY, { ...s, value: null, deleted: true, revision: s.revision + 1, device: 'parent', seq: ++server.seq });
+      a.off = false;
+      await a.sync.syncNow();
+      await tick(35_000);
+      expect(a.deleted).toEqual([]);
+      a.sync.stop();
+    });
+
+    it('the deleting device is not told about its own delete at the next pull', async () => {
+      const a = await linked({ n: 1 });
+      await a.sync.forget(KEY);
+      await a.sync.syncNow();
+      expect(a.deleted).toEqual([]);
+      a.sync.stop();
+    });
+
+    it('a forget while the first PUT of a new save is on the wire still deletes it', async () => {
+      const a = await linked();
+      const b = await linked();
+      await tick(3000);
+      let release!: () => void;
+      server.gate = { match: 'PUT /saves', wait: new Promise<void>((r) => (release = r)) };
+      a.play({ n: 1 }); // a new save, never synced
+      await tick(10); // its first PUT waits on the wire
+      const f = a.sync.forget(KEY);
+      release();
+      await f;
+      await tick(35_000);
+      await b.sync.syncNow();
+      expect(a.read()).toBeNull();
+      expect(b.read()).toBeNull();
+      a.sync.stop();
+      b.sync.stop();
+    });
+
+    it('a delete still waiting from offline is sent before the device unlinks', async () => {
+      const a = await linked({ n: 1 });
+      const b = await linked();
+      await tick(3000);
+      a.off = true;
+      await a.sync.forget(KEY); // offline: the delete waits
+      a.off = false; // back online, unlinked before the retry runs
+      await a.sync.unlink();
+      await tick(70_000);
+      await b.sync.syncNow();
+      expect(b.read()).toBeNull();
+      a.sync.stop();
+      b.sync.stop();
+    });
+
+    it('a refused DELETE (409) drops the waiting delete: no retry loop and the key stays removed', async () => {
+      const a = await linked({ n: 1 });
+      await tick(3000);
+      server.deleteStatus = 409;
+      await a.sync.forget(KEY);
+      await tick(120_000);
+      expect(server.deletes).toHaveLength(1);
+      expect(a.read()).toBeNull();
+      a.sync.stop();
+    });
   });
 });

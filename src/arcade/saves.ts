@@ -46,6 +46,11 @@ export interface SaveSyncOptions {
   now?: () => number;
   /** A newer save arrived and is now in storage: the game reloads its state. */
   onRemoteChange?(key: string, value: unknown): void;
+  /**
+   * The save was deleted on another device (or by a parent) and is now gone from storage: the game
+   * drops it from memory too. A game that keeps the old state and saves it again brings the save back.
+   */
+  onRemoteDelete?(key: string): void;
   /** A save lost a clash and the server kept it as a copy the game can offer. */
   onConflict?(key: string, copy: SaveCopy): void;
 }
@@ -56,6 +61,12 @@ export interface SaveSync {
   /** Removes this device from the family and clears the link. Local saves stay. */
   unlink(): Promise<void>;
   linked(): boolean;
+  /**
+   * Deletes a save: removes it from storage now and from the family's other devices at the next sync.
+   * Offline, the delete waits and goes up later. A newer game saved elsewhere is never lost: it stays,
+   * or is kept as a copy (`onConflict`).
+   */
+  forget(key: string): Promise<void>;
   /** Tell the sync a save changed (call after the game's own setItem). */
   saveNow(key: string): void;
   /** Send changes and pull now. */
@@ -84,6 +95,8 @@ interface KeyState {
   dirty: boolean;
   /** A value the server refused (too large and the like); not retried until the value changes. */
   bad: string | null;
+  /** A delete (`forget`) not yet sent. */
+  del?: boolean;
 }
 
 interface LinkState {
@@ -104,8 +117,10 @@ interface SlotJson {
   owner: string;
   game: string;
   key: string;
+  /** null on a deleted slot. */
   value: unknown;
   revision: number;
+  deleted?: boolean;
 }
 
 interface ConflictNote {
@@ -141,6 +156,11 @@ function fromWire(value: unknown): string {
   return JSON.stringify(value);
 }
 
+/** A slot that holds no game: a tombstone, or a value that is missing. */
+function isGone(s: SlotJson): boolean {
+  return s.deleted === true || s.value === null || s.value === undefined;
+}
+
 /** What the game is told: the parsed save, or the raw string when it was not JSON. */
 function view(raw: string): unknown {
   try {
@@ -169,7 +189,7 @@ function checkPrefixes(opts: SaveSyncOptions): void {
 
 export function createSaveSync(opts: SaveSyncOptions): SaveSync {
   checkPrefixes(opts);
-  if (!opts.apiBase) return inertSync();
+  if (!opts.apiBase) return inertSync(opts);
   const storage: SaveStorage = opts.storage ?? localStorage;
   const doFetch: typeof fetch = opts.fetch ?? ((...a) => fetch(...a));
   const now = opts.now ?? (() => Date.now());
@@ -188,6 +208,8 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
   let retryTimer: ReturnType<typeof setTimeout> | null = null;
   const pushTimers = new Map<string, ReturnType<typeof setTimeout>>();
   const lastPut = new Map<string, number>();
+  /** Keys whose PUT is on the wire now. */
+  const putting = new Set<string>();
   const copies = new Map<string, { key: string; copy: SaveCopy & { raw?: string } }>();
   let ticks = 0;
   let leaving = false;
@@ -280,7 +302,7 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     let res: Response;
     try {
       const text = body === undefined ? undefined : JSON.stringify(body);
-      const keepalive = leaving && method === 'PUT' && text !== undefined && text.length < KEEPALIVE_MAX_BYTES;
+      const keepalive = leaving && (method === 'PUT' || method === 'DELETE') && text !== undefined && text.length < KEEPALIVE_MAX_BYTES;
       res = await doFetch(base + path, { method, headers, body: text, ...(keepalive ? { keepalive: true } : {}) });
     } catch {
       throw new Retry('offline');
@@ -330,13 +352,19 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     if (!st.dirty || st.bad === storage.getItem(key)) return;
     const cur = storage.getItem(key)!;
     const value = toWire(cur);
-    const res = await api('PUT', slotPath(key, false), {
-      owner: st.owner,
-      base_revision: st.rev,
-      client_at: st.at,
-      sent_at: now(),
-      value,
-    });
+    putting.add(key);
+    let res: Reply;
+    try {
+      res = await api('PUT', slotPath(key, false), {
+        owner: st.owner,
+        base_revision: st.rev,
+        client_at: st.at,
+        sent_at: now(),
+        value,
+      });
+    } finally {
+      putting.delete(key);
+    }
     lastPut.set(key, now());
     if (res.status !== 200) {
       // The server refused this value; wait for the game to change it.
@@ -349,7 +377,15 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     // Did the game save again while the PUT was in flight?
     const changed = storage.getItem(key) !== cur;
     detect(key);
-    if (note?.kept === 'theirs') {
+    if (isGone(slot)) {
+      // The slot is a tombstone and the delete was newer: this device's own game is the copy.
+      if (!changed) {
+        dropLocal(key, st, slot.revision);
+        persist();
+        opts.onRemoteDelete?.(key);
+      }
+      // A newer local save keeps its old base, like after a "theirs" reply.
+    } else if (note?.kept === 'theirs') {
       if (!changed) {
         const raw = fromWire(slot.value);
         storage.setItem(key, raw);
@@ -373,6 +409,68 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     if (note) await announce(key, note);
   }
 
+  /** The save is gone elsewhere: remove it here and keep the tombstone's revision as the base. */
+  function dropLocal(key: string, st: KeyState, revision: number): void {
+    storage.removeItem(key);
+    st.rev = revision;
+    st.sent = null;
+    st.seen = null;
+    st.dirty = false;
+    st.bad = null;
+    st.del = false;
+  }
+
+  /** Sends one pending delete (`forget`). */
+  async function pushDelete(key: string): Promise<void> {
+    const st = keyState(key);
+    if (!st.del) return;
+    const res = await api('DELETE', slotPath(key, false), {
+      owner: st.owner,
+      base_revision: st.rev,
+      client_at: st.at,
+      sent_at: now(),
+    });
+    lastPut.set(key, now());
+    if (res.status === 404) {
+      // Already gone elsewhere: done. A later save creates the slot fresh.
+      st.del = false;
+      st.rev = 0;
+      persist();
+      return;
+    }
+    if (res.status !== 200 || !res.body?.slot) {
+      // Refused (a removed child, a bad request): do not retry forever.
+      st.del = false;
+      persist();
+      return;
+    }
+    const slot = res.body.slot as SlotJson;
+    const note = res.body.conflict as ConflictNote | undefined;
+    st.del = false;
+    if (!isGone(slot) && (res.body.kept === 'theirs' || note?.kept === 'theirs')) {
+      // The delete lost: another device saved a newer game. A save made meanwhile
+      // here stays dirty with its old base; otherwise restore the other game.
+      detect(key);
+      if (!st.dirty) {
+        const raw = fromWire(slot.value);
+        storage.setItem(key, raw);
+        st.rev = slot.revision;
+        st.sent = raw;
+        st.seen = raw;
+        st.bad = null;
+        persist();
+        opts.onRemoteChange?.(key, view(raw));
+      } else persist();
+    } else {
+      st.rev = slot.revision;
+      st.sent = null;
+      persist();
+      // A save made since the delete builds on the tombstone: detect() marks it dirty.
+      detect(key);
+    }
+    if (note) await announce(key, note);
+  }
+
   async function announce(key: string, note: ConflictNote): Promise<void> {
     if (!opts.onConflict || key === quietKey) return;
     let list: SaveCopy[] = [];
@@ -388,7 +486,7 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
   async function listCopies(key: string): Promise<SaveCopy[]> {
     const res = await api('GET', slotPath(key, true));
     if (res.status !== 200) return [];
-    const out: (SaveCopy & { raw: string })[] = (res.body.conflicts ?? []).map((c: any) => ({
+    const out: (SaveCopy & { raw: string })[] = (res.body.conflicts ?? []).filter((c: any) => c.value !== null && c.value !== undefined).map((c: any) => ({
       id: c.id,
       client_at: c.client_at,
       device_name: c.device_name ?? null,
@@ -409,7 +507,16 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
         detect(s.key);
         const st = keyState(s.key);
         // Never adopt over a save that is not on the server yet: it goes up first.
-        if (isDirty(s.key) || s.revision <= st.rev) continue;
+        if (s.revision <= st.rev) continue;
+        if (isGone(s)) {
+          // Deleted elsewhere. A save not sent yet goes up first (it wins or becomes a copy).
+          if (isDirty(s.key)) continue;
+          const wasThere = storage.getItem(s.key) !== null;
+          dropLocal(s.key, st, s.revision);
+          if (wasThere) opts.onRemoteDelete?.(s.key);
+          continue;
+        }
+        if (isDirty(s.key) || st.del) continue;
         const raw = fromWire(s.value);
         storage.setItem(s.key, raw);
         st.rev = s.revision;
@@ -429,11 +536,21 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     for (const key of watched()) {
       if (!link) return;
       detect(key);
-      if (!isDirty(key) || keyState(key).bad === storage.getItem(key)) continue;
+      const pending = keyState(key).del === true;
+      if (!pending && (!isDirty(key) || keyState(key).bad === storage.getItem(key))) continue;
       const due = (lastPut.get(key) ?? -Infinity) + MIN_PUT_GAP_MS;
       if (!force && now() < due) {
         schedulePush(key);
         continue;
+      }
+      if (pending) {
+        await pushDelete(key);
+        detect(key);
+        if (!isDirty(key) || keyState(key).bad === storage.getItem(key)) continue;
+        if (!force) {
+          schedulePush(key);
+          continue;
+        }
       }
       await push(key);
     }
@@ -505,7 +622,7 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     if (!link) return;
     for (const key of watched()) {
       detect(key);
-      if (isDirty(key)) schedulePush(key);
+      if (isDirty(key) || keyState(key).del) schedulePush(key);
     }
     persist();
   }
@@ -570,6 +687,7 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     async unlink() {
       if (link) {
         try {
+          await run(true, false); // send deletes still waiting
           await api('DELETE', '/devices/me');
         } catch {
           /* the link is cleared either way */
@@ -583,6 +701,25 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
       detect(key);
       if (isDirty(key)) schedulePush(key);
       persist();
+    },
+    async forget(key) {
+      if (!matches(key)) return;
+      if (!link) {
+        storage.removeItem(key);
+        return;
+      }
+      detect(key);
+      const st = keyState(key);
+      storage.removeItem(key);
+      st.seen = null;
+      st.dirty = false;
+      st.bad = null;
+      st.at = now();
+      // Only a save the server may hold needs a delete; a never-synced key has nothing to remove.
+      st.del = st.rev > 0 || st.sent !== null || putting.has(key);
+      st.sent = null;
+      persist();
+      if (st.del) await run(true, false);
     },
     syncNow: () => run(true, true),
     conflicts: (key) => conflictsOf(key),
@@ -668,7 +805,7 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
 }
 
 /** What a game gets when it passes no `apiBase`: every call does nothing, nothing is scheduled. */
-function inertSync(): SaveSync {
+function inertSync(opts: SaveSyncOptions): SaveSync {
   return {
     async link() {
       throw new Error('save sync is off: no apiBase');
@@ -679,6 +816,11 @@ function inertSync(): SaveSync {
     async syncNow() {},
     async conflicts() {
       return [];
+    },
+    async forget(key) {
+      // Sync is off, but the game still asked for the save to go: remove it from its own storage.
+      const listed = opts.keys.some((k) => (k.endsWith('*') ? key.startsWith(k.slice(0, -1)) : k === key));
+      if (listed) (opts.storage ?? localStorage).removeItem(key);
     },
     async keepCopy() {},
     async dismissCopy() {},

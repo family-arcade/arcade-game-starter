@@ -215,6 +215,8 @@ A game can keep its saved progress on a family accounts server, so it follows a 
 
 A parent links each device once: on the family page choose "Link a device", then type the 8-character code on the child's device. After that saves sync quietly. When two devices both played offline, the newest save is kept and the other is offered as "Continue the other device's game?". For a game that is not built from this kit, `npm run build:saves` makes one script file (`dist-saves/arcade-saves.js`) to include with a script tag. The steps for a helper are in `AGENTS.md`.
 
+A game can delete a save with `sync.forget(key)`. The save leaves this device at once and leaves the family's other devices at their next sync (offline, the delete waits). A parent can also delete a child's saves from the family's accounts server. When a save is deleted on another device, the game's `onRemoteDelete(key)` runs after the save is gone from storage, and the game drops it from memory. A newer game on another device wins over a delete; a delete that wins keeps that game as a copy the game can offer.
+
 ## Dev tools
 
 Every look-and-tune page (a sample page comes with the template) is listed on
