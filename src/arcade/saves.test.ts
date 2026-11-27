@@ -29,6 +29,7 @@ class FakeServer {
   gate: { match: string; wait: Promise<void> } | null = null;
   rateKeys = new Set<string>(); // PUTs for these keys get a 429
   refuse = 0; // answer this many next PUTs with 413
+  listChildren = true; // GET /children answers the list; false answers 403 scope
   pageSize = 0; // when set, GET /saves answers this many slots at a time
   foreign: { owner: string; key: string; value: object; revision: number }[] = []; // slots of another owner
 
@@ -157,6 +158,10 @@ class FakeServer {
       const conflicts = (this.copies.get(key) ?? []).map((c) => ({ id: c.id, value: c.value, client_at: c.at, device_name: this.names.get(c.device) ?? null }));
       return this.json(200, { slot: { key, revision: s.revision, deleted: s.deleted === true }, conflicts, ...(s.deleted ? { deleted: true } : {}) });
     }
+    if (method === 'GET' && path === '/children') {
+      if (this.listChildren) return this.json(200, { children: [{ id: 'p-1', nickname: 'Robin', color: '#e11d48' }] });
+      return this.json(403, { error: { code: 'scope', message: 'no' } });
+    }
     if (method === 'DELETE' && path.startsWith('/saves/conflicts/')) {
       const id = path.split('/')[3];
       for (const [k, cs] of this.copies) this.copies.set(k, cs.filter((c) => c.id !== id));
@@ -243,6 +248,15 @@ describe('save sync', () => {
     await d.sync.link(server.newCode(), 'Tablet');
     return d;
   }
+
+  it('lists the children, and reports a refused device as scope', async () => {
+    const a = await linked();
+    expect(await a.sync.children()).toEqual([{ id: 'p-1', nickname: 'Robin', color: '#e11d48' }]);
+    server.listChildren = false;
+    await expect(a.sync.children()).rejects.toMatchObject({ code: 'scope' });
+    const b = device(server);
+    await expect(b.sync.children()).rejects.toMatchObject({ code: 'not_linked' });
+  });
 
   it('uploads existing local saves on the first link', async () => {
     const a = await linked({ stars: 3 });

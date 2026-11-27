@@ -55,12 +55,26 @@ export interface SaveSyncOptions {
   onConflict?(key: string, copy: SaveCopy): void;
 }
 
+/** A child of the family, as the accounts server shares it with a game. */
+export interface SaveChild {
+  id: string;
+  nickname: string;
+  color: string;
+}
+
 export interface SaveSync {
   /** Links this device with the 8-character code from a parent. Rejects with `.code` set on a bad code. */
   link(code: string, deviceName: string): Promise<void>;
   /** Removes this device from the family and clears the link. Local saves stay. */
   unlink(): Promise<void>;
   linked(): boolean;
+  /**
+   * The family's children (id, nickname, color), for a game that lets a child pick who is playing.
+   * Use `id` as the save's owner. Rejects with `.code` "scope" when the accounts server refuses this
+   * device (it is not allowed to read it), "offline" when the server cannot be reached and
+   * "not_linked" before `link`.
+   */
+  children(): Promise<SaveChild[]>;
   /**
    * Deletes a save: removes it from storage now and from the family's other devices at the next sync.
    * Offline, the delete waits and goes up later. A newer game saved elsewhere is never lost: it stays,
@@ -654,6 +668,22 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
   if (link) void run(false, true);
 
   return {
+    async children() {
+      if (!link) throw Object.assign(new Error('not linked'), { code: 'not_linked' });
+      let res: Reply;
+      try {
+        res = await api('GET', '/children');
+      } catch (e) {
+        if (e instanceof LinkLost) throw Object.assign(new Error('link lost'), { code: 'not_linked' });
+        throw Object.assign(new Error('offline'), { code: 'offline' });
+      }
+      if (res.status !== 200 || !Array.isArray(res.body?.children)) {
+        const err = new Error(res.body?.error?.message ?? 'children failed') as Error & { code?: string };
+        err.code = res.body?.error?.code ?? 'failed';
+        throw err;
+      }
+      return res.body.children as SaveChild[];
+    },
     async link(code, deviceName) {
       const res = await api('POST', '/devices/link', { code, device_name: deviceName }, false);
       if (res.status !== 201) {
@@ -812,6 +842,9 @@ function inertSync(opts: SaveSyncOptions): SaveSync {
     },
     async unlink() {},
     linked: () => false,
+    async children() {
+      throw Object.assign(new Error('save sync is off: no apiBase'), { code: 'not_linked' });
+    },
     saveNow() {},
     async syncNow() {},
     async conflicts() {
