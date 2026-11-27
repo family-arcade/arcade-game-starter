@@ -53,6 +53,12 @@ export interface SaveSyncOptions {
   onRemoteDelete?(key: string): void;
   /** A save lost a clash and the server kept it as a copy the game can offer. */
   onConflict?(key: string, copy: SaveCopy): void;
+  /**
+   * The accounts server refused this device's saves with 403 "scope": its token is made for another
+   * game than `game`, so nothing of this game syncs. Called once per refused game id; show the player a
+   * message (link again with a code made for this game).
+   */
+  onScopeRefused?(game: string): void;
 }
 
 /** A child of the family, as the accounts server shares it with a game. */
@@ -63,8 +69,10 @@ export interface SaveChild {
 }
 
 export interface SaveSync {
-  /** Links this device with the 8-character code from a parent. Rejects with `.code` set on a bad code. */
-  link(code: string, deviceName: string): Promise<void>;
+  /** Links this device with the 8-character code from a parent. Rejects with `.code` set on a bad code.
+   * Pass `{ game }` (the game's id) to accept only a code made for that game: a code for the whole family or
+   * another game rejects with `.code` "game_mismatch" and stays unused. A game on its own site should always pass it. */
+  link(code: string, deviceName: string, options?: { game?: string }): Promise<void>;
   /** Removes this device from the family and clears the link. Local saves stay. */
   unlink(): Promise<void>;
   linked(): boolean;
@@ -309,6 +317,8 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     return keyState(key).dirty;
   }
 
+  let scopeTold = false;
+
   async function api(method: string, path: string, body?: unknown, auth = true): Promise<Reply> {
     const headers: Record<string, string> = { accept: 'application/json' };
     if (body !== undefined) headers['content-type'] = 'application/json';
@@ -335,6 +345,10 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
     if (res.status === 401 && auth && (code === 'token_revoked' || code === 'invalid_token')) {
       clearLink();
       throw new LinkLost('link lost');
+    }
+    if (res.status === 403 && code === 'scope' && !scopeTold) {
+      scopeTold = true;
+      opts.onScopeRefused?.(opts.game);
     }
     if (res.status === 429) {
       rateUntil = now() + (reply.retryAfter ?? 5) * 1000;
@@ -684,8 +698,8 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
       }
       return res.body.children as SaveChild[];
     },
-    async link(code, deviceName) {
-      const res = await api('POST', '/devices/link', { code, device_name: deviceName }, false);
+    async link(code, deviceName, options) {
+      const res = await api('POST', '/devices/link', { code, device_name: deviceName, ...(options?.game ? { game: options.game } : {}) }, false);
       if (res.status !== 201) {
         const err = new Error(res.body?.error?.message ?? 'link failed') as Error & { code?: string };
         err.code = res.body?.error?.code;
@@ -837,7 +851,7 @@ export function createSaveSync(opts: SaveSyncOptions): SaveSync {
 /** What a game gets when it passes no `apiBase`: every call does nothing, nothing is scheduled. */
 function inertSync(opts: SaveSyncOptions): SaveSync {
   return {
-    async link() {
+    async link(): Promise<void> {
       throw new Error('save sync is off: no apiBase');
     },
     async unlink() {},

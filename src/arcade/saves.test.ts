@@ -29,7 +29,9 @@ class FakeServer {
   gate: { match: string; wait: Promise<void> } | null = null;
   rateKeys = new Set<string>(); // PUTs for these keys get a 429
   refuse = 0; // answer this many next PUTs with 413
+  codeGame: string | null = null; // the game the next codes are made for
   listChildren = true; // GET /children answers the list; false answers 403 scope
+  refuseScope = false; // saves answer 403 scope
   pageSize = 0; // when set, GET /saves answers this many slots at a time
   foreign: { owner: string; key: string; value: object; revision: number }[] = []; // slots of another owner
 
@@ -55,6 +57,7 @@ class FakeServer {
       await g.wait;
     }
     if (method === 'POST' && path === '/devices/link') {
+      if (body.game && body.game !== this.codeGame) return this.json(422, { error: { code: 'game_mismatch', message: 'no' } });
       if (!this.codes.delete(body.code)) return this.json(422, { error: { code: 'invalid_code', message: 'bad' } });
       const id = 'dev' + ++this.n;
       const token = 'dt_secret' + this.n;
@@ -71,6 +74,7 @@ class FakeServer {
       this.revoked.add(token);
       return this.json(204, null);
     }
+    if (this.refuseScope && path.startsWith('/saves')) return this.json(403, { error: { code: 'scope', message: 'no' } });
     if (method === 'PUT' || (method === 'DELETE' && path.startsWith('/saves/') && !path.startsWith('/saves/conflicts/'))) this.keepalives.push((init as { keepalive?: boolean }).keepalive === true);
     const list = this.copies;
     if (method === 'PUT' && path.startsWith('/saves/')) {
@@ -197,7 +201,7 @@ interface Device {
   read(): any;
 }
 
-function device(server: FakeServer, seed?: object): Device {
+function device(server: FakeServer, seed?: object, extra: Partial<Parameters<typeof createSaveSync>[0]> = {}): Device {
   const storage = memoryStorage();
   if (seed) storage.setItem(KEY, JSON.stringify(seed));
   const d: Device = {
@@ -216,6 +220,7 @@ function device(server: FakeServer, seed?: object): Device {
       onRemoteDelete: (k) => void d.deleted.push(k),
       onRemoteChange: (_k, v) => void d.remote.push(v),
       onConflict: (_k, c) => void d.conflicts.push(c),
+      ...extra,
     }),
     play(value) {
       storage.setItem(KEY, JSON.stringify(value));
@@ -256,6 +261,26 @@ describe('save sync', () => {
     await expect(a.sync.children()).rejects.toMatchObject({ code: 'scope' });
     const b = device(server);
     await expect(b.sync.children()).rejects.toMatchObject({ code: 'not_linked' });
+  });
+
+  it('tells the game once when its saves are refused with scope', async () => {
+    const refused: string[] = [];
+    const d = device(server, undefined, { onScopeRefused: (g: string) => void refused.push(g) });
+    await d.sync.link(server.newCode(), 'Tablet');
+    server.refuseScope = true;
+    d.play({ stars: 9 });
+    await d.sync.syncNow();
+    await d.sync.syncNow();
+    expect(refused).toEqual([GAME]);
+  });
+
+  it('link with a game refuses a code of another scope', async () => {
+    const d = device(server);
+    await expect(d.sync.link(server.newCode(), 'Tablet', { game: GAME })).rejects.toMatchObject({ code: 'game_mismatch' });
+    expect(d.sync.linked()).toBe(false);
+    server.codeGame = GAME;
+    await d.sync.link(server.newCode(), 'Tablet', { game: GAME });
+    expect(d.sync.linked()).toBe(true);
   });
 
   it('uploads existing local saves on the first link', async () => {
